@@ -1,8 +1,7 @@
 const fs = require('fs');
 const vm = require('vm');
 
-const tpl = fs.readFileSync('D:/planai/field/interaktif/Field_Journey_17_06_2026_interaktif.html', 'utf8');
-const safeCode = fs.readFileSync('D:/planai/field/js/replay/FieldSafeReplay.js', 'utf8');
+const tpl = fs.readFileSync('D:/planai/field/interaktif/Field_Journey_18_06_2026_interaktif.html', 'utf8');
 const cinematicCode = fs.readFileSync('D:/planai/field/js/replay/FieldCinematicReport.js', 'utf8');
 const assetsCode = fs.readFileSync('D:/planai/field/js/replay/FieldReplayAssets.js', 'utf8');
 
@@ -12,7 +11,6 @@ const ctx = {
     safeJsonInHtml: (o) => JSON.stringify(o).replace(/</g, '\\u003c'),
   },
 };
-vm.runInNewContext(safeCode, ctx);
 vm.runInNewContext(assetsCode, ctx);
 vm.runInNewContext(cinematicCode, ctx);
 
@@ -30,7 +28,6 @@ const payload = {
       path: [
         { lat: 39.8668, lon: 32.8170, ts: '2026-06-17T23:23:29.425Z' },
         { lat: 39.8669, lon: 32.8172, ts: '2026-06-17T23:24:29.425Z' },
-        { lat: 39.8670, lon: 32.8175, ts: '2026-06-17T23:25:29.425Z' },
       ],
     },
     {
@@ -43,16 +40,13 @@ const payload = {
 };
 
 const html = ctx.window.FieldCinematicReport.buildReplayHtml(payload);
+const ref = tpl;
 const checks = {
   hasInlineReport: /<script>window\.__PLANAI_REPORT__=/.test(html),
-  noCsp: !html.includes('Content-Security-Policy'),
-  noJsonScript: !html.includes('id="planai-report-data"'),
-  noModuleRequired: !html.includes('<script type="module">'),
-  hasSafeRoot: html.includes('id="psr-app"'),
-  hasSafeBoot: html.includes('__PLANAI_REPLAY_MODE__'),
+  hasCinematicModule: html.includes('<script type="module">'),
+  pureCinematic: !html.includes('psr-app') && !html.includes('planai-replay-gate'),
+  hasAudioPlayer: html.includes('audioDataUrl') && html.includes('Be.jsx("audio"'),
   hasTrack: html.includes('"kind":"track"'),
-  hasAudio: html.includes('"audioDataUrl"'),
-  offlineFonts: !html.includes('fonts.googleapis.com'),
 };
 console.log(checks);
 const ok = Object.values(checks).every(Boolean);
