@@ -1,0 +1,30 @@
+{
+  "version": "1.0.0",
+  "generatedAt": "2026-06-23T11:30:47.484Z",
+  "modules": [
+    {
+      "path": "js/app.js",
+      "sha256": "9f1d13a6a430bca83f3e826e10a2414c4ab3159e5af8174f9beef7ae0417a585"
+    },
+    {
+      "path": "js/spatial/SpatialSecurity.js",
+      "sha256": "36b61b5c8d85d78c1a35515f4f939356502efecc08f0d9b4238435f856ef10b6"
+    },
+    {
+      "path": "js/security/DeviceSecurity.js",
+      "sha256": "e78ad87c3492f597913c9b6fbb04bdf40ff0857c0eafa131f38b737e3fb22645"
+    },
+    {
+      "path": "js/security/SecurityOrchestrator.js",
+      "sha256": "fbbea8798c18ece3f7f5aa218f7f8f8609c9654fdf9cb6937fb6fd9c1e20b671"
+    },
+    {
+      "path": "js/import/ImportSandbox.js",
+      "sha256": "8727233b05ca1676f5f8aab75816c52fdb2a7d19f3f3e95831909683125ae43e"
+    },
+    {
+      "path": "js/spatial/SpatialLimitsCore.js",
+      "sha256": "8298f3a3567953c037e7c7b435ea110c97c6293ea430877a26085ea545d4a944"
+    }
+  ]
+}
