@@ -47,6 +47,38 @@ function syncFieldDockMetrics() {
   const h = Math.ceil(dock.getBoundingClientRect().height) || 56;
   document.documentElement.style.setProperty('--field-dock-total', h + 'px');
 }
+
+/** Side panels / tool sheets — last opened layer wins (z-index stack). */
+const FIELD_UI_Z_BASE = 1960;
+const FIELD_UI_Z_MODAL_BASE = 2980;
+let _fieldUiZSeq = 0;
+const FIELD_UI_LAYER_MAP = {
+  'field-note-popup': { panel: 'field-note-popup' },
+  'field-notes-panel': { panel: 'field-notes-panel', backdrop: 'field-notes-sheet-backdrop' },
+  'field-photo-sheet': { panel: 'field-photo-sheet', backdrop: 'field-photo-sheet-backdrop' },
+  'field-photo-voice-sheet': { panel: 'field-photo-voice-sheet' },
+  'field-photo-viewer': { panel: 'field-photo-viewer' },
+  'field-permissions-sheet': { panel: 'field-permissions-sheet', backdrop: 'field-permissions-backdrop' },
+  'field-import-sheet': { panel: 'field-import-sheet', backdrop: 'field-import-backdrop' },
+  'field-export-sheet': { panel: 'field-export-sheet', backdrop: 'field-export-backdrop' },
+  'field-report-viewer': { panel: 'field-report-viewer', backdrop: 'field-report-viewer-backdrop' },
+};
+function fieldUiRaise(layerId, opts) {
+  if (!layerId) return;
+  const def = FIELD_UI_LAYER_MAP[layerId];
+  if (!def) return;
+  _fieldUiZSeq += 2;
+  const base = opts?.modal ? FIELD_UI_Z_MODAL_BASE : FIELD_UI_Z_BASE;
+  const z = base + _fieldUiZSeq;
+  const panel = document.getElementById(def.panel);
+  if (panel) panel.style.zIndex = String(z);
+  if (def.backdrop) {
+    const bd = document.getElementById(def.backdrop);
+    if (bd) bd.style.zIndex = String(z - 1);
+  }
+}
+if (typeof window !== 'undefined') window.fieldUiRaise = fieldUiRaise;
+
 function setDeleteButtonVisible(show) {
   const btn = document.getElementById('btn-delete');
   if (!btn) return;
@@ -296,6 +328,9 @@ const PA_I18N = {
     'slope.nothingToSave': 'Önce eğim analizi çalıştırın', 'slope.running': 'Eğim hesaplanıyor…',
     'slope.minElev': 'Min. yükseklik', 'slope.maxElev': 'Maks. yükseklik', 'slope.avgSlope': 'Ort. eğim',
     'slope.maxSlope': 'Maks. eğim', 'slope.aspect': 'Baskın yön', 'slope.area': 'Analiz alanı',
+    'slope.p75Slope': 'Tipik eğim (P75)', 'slope.demNote': 'DEM arazi yüzeyi; teraslı yollar daha düşük görünebilir',
+    'slope.demNoteHybrid': 'DEM: Terrarium + Open-Meteo doğrulama (küçük alan)',
+    'slope.refining': 'Yükseklik doğrulanıyor…',
     'slope.needArea': 'Önce poligon veya daire seçin', 'slope.offline': 'DEM yüklenemedi — ağ gerekli',
     'tool.select': 'Seçme aracı', 'tool.info': 'Bilgi aracı', 'tool.point': 'Nokta', 'tool.line': 'Ölçüm', 'tool.polyline': 'Kırık ölçüm',
     'tool.polygon': 'Poligon', 'tool.circle': 'Eğim analizi', 'tool.text': 'Metin', 'tool.eraser': 'Silgi',
@@ -772,6 +807,9 @@ const PA_I18N = {
     'slope.nothingToSave': 'Run slope analysis first', 'slope.running': 'Computing slope…',
     'slope.minElev': 'Min elevation', 'slope.maxElev': 'Max elevation', 'slope.avgSlope': 'Avg slope',
     'slope.maxSlope': 'Max slope', 'slope.aspect': 'Dominant aspect', 'slope.area': 'Analysis area',
+    'slope.p75Slope': 'Typical slope (P75)', 'slope.demNote': 'DEM terrain surface; terraced paths may read lower',
+    'slope.demNoteHybrid': 'DEM: Terrarium + Open-Meteo check (small area)',
+    'slope.refining': 'Verifying elevation…',
     'slope.needArea': 'Select a polygon or circle first', 'slope.offline': 'DEM failed — network required',
     'tool.select': 'Select tool', 'tool.info': 'Info tool', 'tool.point': 'Point', 'tool.line': 'Measure', 'tool.polyline': 'Polyline measure',
     'tool.polygon': 'Polygon', 'tool.circle': 'Slope analysis', 'tool.text': 'Text', 'tool.eraser': 'Eraser',
@@ -1810,6 +1848,9 @@ function updateFieldAnalysisActions(obj) {
 const _demTileCache = {};
 const _slopeState = { active: false, objId: null, imageCanvas: null, worldBounds: null, clipWorld: null, stats: null };
 let _slopeRunning = false;
+let _slopeDebounceTimer = null;
+let _slopePendingObj = null;
+let _fieldDrawDragRaf = 0;
 let _slopeAnalysisReport = null;
 
 const SLOPE_LEGEND_STOPS = [
@@ -1851,32 +1892,136 @@ function slopeColorRgb(deg) {
   return [100, 0, 0];
 }
 
-/** Slope (°) and aspect from DEM — horizontal spacing in meters (not pixel index). */
-function slopeDegAspectFromElevGrid(elevGrid, row, col, rows, cols, bb) {
+function bboxSpanMeters(bb) {
+  const lat = (bb.minLat + bb.maxLat) * 0.5;
+  const w = (bb.maxLon - bb.minLon) * 111320 * Math.cos(lat * Math.PI / 180);
+  const h = (bb.maxLat - bb.minLat) * 111320;
+  return Math.max(w, h, 1);
+}
+
+const TERRARIUM_MAX_ZOOM = 15;
+
+function slopeDemZoom(bb) {
+  const spanM = bboxSpanMeters(bb);
+  let z = 11;
+  if (spanM <= 400) z = 15;
+  else if (spanM <= 900) z = 15;
+  else if (spanM <= 1400) z = 14;
+  else if (spanM <= 4500) z = 13;
+  else if (spanM <= 14000) z = 12;
+  else z = 11;
+  return Math.min(z, TERRARIUM_MAX_ZOOM);
+}
+
+/** Ground meters per Terrarium pixel at latitude. */
+function demMetersPerPixel(z, lat) {
+  return (40075016.686 / Math.pow(2, z) / 256) * Math.cos(lat * Math.PI / 180);
+}
+
+function slopeNativeGridDims(bb, z) {
+  const latMid = (bb.minLat + bb.maxLat) * 0.5;
+  const mpd = demMetersPerPixel(z, latMid);
+  const spanM = bboxSpanMeters(bb);
+  const n = Math.ceil(spanM / Math.max(mpd, 0.5));
+  return Math.min(256, Math.max(48, n));
+}
+
+function tilesForSlopeBbox(bb, z, maxTiles) {
+  const tl = latLonToTileXY(bb.maxLat, bb.minLon, z);
+  const br = latLonToTileXY(bb.minLat, bb.maxLon, z);
+  const tiles = [];
+  for (let tx = tl.x; tx <= br.x; tx++) {
+    for (let ty = tl.y; ty <= br.y; ty++) {
+      tiles.push([z, tx, ty]);
+      if (tiles.length > maxTiles) return null;
+    }
+  }
+  return tiles;
+}
+
+function sampleElevAtLatLonNN(elevTiles, z, lat, lon) {
+  const n = Math.pow(2, z);
+  const x = (lon + 180) / 360 * n;
+  const latRad = lat * Math.PI / 180;
+  const y = (1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2 * n;
+  const tx = Math.floor(x);
+  const ty = Math.floor(y);
+  const lx = Math.min(255, Math.max(0, Math.round((x - tx) * 256)));
+  const ly = Math.min(255, Math.max(0, Math.round((y - ty) * 256)));
+  return elevAtTilePixel(elevTiles, z, tx, ty, lx, ly);
+}
+
+function localElevRangeM(elevGrid, row, col, rows, cols, radius) {
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+  for (let dr = -radius; dr <= radius; dr++) {
+    for (let dc = -radius; dc <= radius; dc++) {
+      const z = elevGridAt(elevGrid, row + dr, col + dc, rows, cols);
+      if (isNaN(z)) continue;
+      minZ = Math.min(minZ, z);
+      maxZ = Math.max(maxZ, z);
+    }
+  }
+  return isFinite(minZ) && isFinite(maxZ) ? maxZ - minZ : NaN;
+}
+
+function slopeCellMeters(bb, rows, cols, row, col) {
   const lat = bb.maxLat - (row / Math.max(1, rows - 1)) * (bb.maxLat - bb.minLat);
   const dLatDeg = (bb.maxLat - bb.minLat) / Math.max(1, rows - 1);
   const dLonDeg = (bb.maxLon - bb.minLon) / Math.max(1, cols - 1);
-  const dxM = dLonDeg * 111320 * Math.cos(lat * Math.PI / 180);
-  const dyM = dLatDeg * 111320;
+  return {
+    dxM: dLonDeg * 111320 * Math.cos(lat * Math.PI / 180),
+    dyM: dLatDeg * 111320,
+  };
+}
+
+/** Walk-style central gradient — stable on water and open terrain. */
+function slopeDegAspectFromElevGrid(elevGrid, row, col, rows, cols, bb, mpdX, mpdY) {
+  const lat = bb.maxLat - (row / Math.max(1, rows - 1)) * (bb.maxLat - bb.minLat);
+  const dLatDeg = (bb.maxLat - bb.minLat) / Math.max(1, rows - 1);
+  const dLonDeg = (bb.maxLon - bb.minLon) / Math.max(1, cols - 1);
+  const dxM = mpdX != null ? mpdX : dLonDeg * 111320 * Math.cos(lat * Math.PI / 180);
+  const dyM = mpdY != null ? mpdY : dLatDeg * 111320;
   const r1 = row > 0 ? row - 1 : row;
   const r2 = row < rows - 1 ? row + 1 : row;
   const c1 = col > 0 ? col - 1 : col;
   const c2 = col < cols - 1 ? col + 1 : col;
   const v = elevGrid[row * cols + col];
-  const vx1 = elevGrid[row * cols + c1], vx2 = elevGrid[row * cols + c2];
-  const vy1 = elevGrid[r1 * cols + col], vy2 = elevGrid[r2 * cols + col];
-  if (v == null || isNaN(v) || [vx1, vx2, vy1, vy2].some(x => x == null || isNaN(x))) return { deg: NaN, aspect: NaN };
+  const vx1 = elevGrid[row * cols + c1];
+  const vx2 = elevGrid[row * cols + c2];
+  const vy1 = elevGrid[r1 * cols + col];
+  const vy2 = elevGrid[r2 * cols + col];
+  if (v == null || isNaN(v) || [vx1, vx2, vy1, vy2].some(x => x == null || isNaN(x))) {
+    return { deg: NaN, aspect: NaN };
+  }
   const spanX = (c2 - c1) * dxM;
   const spanY = (r2 - r1) * dyM;
   const dzdx = spanX > 1e-6 ? (vx2 - vx1) / spanX : 0;
   const dzdy = spanY > 1e-6 ? (vy2 - vy1) / spanY : 0;
-  const deg = Math.atan(Math.sqrt(dzdx * dzdx + dzdy * dzdy)) * 180 / Math.PI;
+  let deg = Math.atan(Math.sqrt(dzdx * dzdx + dzdy * dzdy)) * 180 / Math.PI;
   const aspect = (Math.atan2(dzdy, dzdx) * 180 / Math.PI + 360) % 360;
+  const range3 = localElevRangeM(elevGrid, row, col, rows, cols, 1);
+  if (isFinite(range3) && range3 < 2.5) {
+    const span = Math.max(dxM, dyM, 1e-3);
+    deg = Math.min(deg, Math.atan(range3 / span) * 180 / Math.PI);
+  }
   return { deg, aspect };
 }
 
-function slopeDegFromElevGrid(elevGrid, row, col, rows, cols, bb) {
-  return slopeDegAspectFromElevGrid(elevGrid, row, col, rows, cols, bb).deg;
+function slopePercentile(sorted, p) {
+  if (!sorted.length) return null;
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(p * sorted.length) - 1));
+  return sorted[idx];
+}
+
+function elevGridAt(elevGrid, row, col, rows, cols) {
+  if (row < 0 || row >= rows || col < 0 || col >= cols) return NaN;
+  const v = elevGrid[row * cols + col];
+  return (v == null || isNaN(v)) ? NaN : v;
+}
+
+function slopeDegFromElevGrid(elevGrid, row, col, rows, cols, bb, mpdX, mpdY) {
+  return slopeDegAspectFromElevGrid(elevGrid, row, col, rows, cols, bb, mpdX, mpdY).deg;
 }
 
 function formatSlopeStatValue(v, suffix) {
@@ -2145,6 +2290,70 @@ async function fetchElevationsOpenMeteo(lats, lons) {
   }
 }
 
+const SLOPE_OPENMETEO_MAX_AREA_M2 = 120000;
+
+async function fillOpenMeteoElevGridFull(elevGrid, cols, rows, bb) {
+  const batch = 80;
+  const tasks = [];
+  for (let row = 0; row < rows; row++) {
+    for (let col = 0; col < cols; col++) {
+      tasks.push({ row, col, i: row * cols + col });
+    }
+  }
+  for (let off = 0; off < tasks.length; off += batch) {
+    const chunk = tasks.slice(off, off + batch);
+    const lats = chunk.map(t => bb.maxLat - (t.row / Math.max(1, rows - 1)) * (bb.maxLat - bb.minLat));
+    const lons = chunk.map(t => bb.minLon + (t.col / Math.max(1, cols - 1)) * (bb.maxLon - bb.minLon));
+    const elev = await fetchElevationsOpenMeteo(lats, lons);
+    if (!elev) continue;
+    chunk.forEach((t, j) => {
+      const e = elev[j];
+      if (e != null && isFinite(e)) elevGrid[t.i] = e;
+    });
+  }
+  let ok = false;
+  for (let i = 0; i < elevGrid.length; i++) {
+    if (isFinite(elevGrid[i])) { ok = true; break; }
+  }
+  return ok;
+}
+
+function sampleElevFromLatLonGrid(elevGrid, cols, rows, bb, lat, lon) {
+  if (bb.maxLon <= bb.minLon || bb.maxLat <= bb.minLat) return NaN;
+  const colF = ((lon - bb.minLon) / (bb.maxLon - bb.minLon)) * (cols - 1);
+  const rowF = ((bb.maxLat - lat) / (bb.maxLat - bb.minLat)) * (rows - 1);
+  const c1 = Math.floor(colF);
+  const r1 = Math.floor(rowF);
+  const c2 = Math.min(cols - 1, c1 + 1);
+  const r2 = Math.min(rows - 1, r1 + 1);
+  const fx = colF - c1;
+  const fy = rowF - r1;
+  const e00 = elevGridAt(elevGrid, r1, c1, rows, cols);
+  const e10 = elevGridAt(elevGrid, r1, c2, rows, cols);
+  const e01 = elevGridAt(elevGrid, r2, c1, rows, cols);
+  const e11 = elevGridAt(elevGrid, r2, c2, rows, cols);
+  const corners = [e00, e10, e01, e11].filter(v => isFinite(v));
+  if (!corners.length) return NaN;
+  if (corners.length < 4) return corners.reduce((a, b) => a + b, 0) / corners.length;
+  return e00 * (1 - fx) * (1 - fy) + e10 * fx * (1 - fy) + e01 * (1 - fx) * fy + e11 * fx * fy;
+}
+
+async function refineElevGridOpenMeteo(elevGrid, cols, rows, bb) {
+  const omN = Math.min(32, Math.max(20, Math.round(Math.sqrt(cols * rows) * 0.45)));
+  const omGrid = new Float32Array(omN * omN);
+  omGrid.fill(NaN);
+  if (!await fillOpenMeteoElevGridFull(omGrid, omN, omN, bb)) return false;
+  for (let row = 0; row < rows; row++) {
+    for (let col = 0; col < cols; col++) {
+      const lat = bb.maxLat - (row / Math.max(1, rows - 1)) * (bb.maxLat - bb.minLat);
+      const lon = bb.minLon + (col / Math.max(1, cols - 1)) * (bb.maxLon - bb.minLon);
+      const om = sampleElevFromLatLonGrid(omGrid, omN, omN, bb, lat, lon);
+      if (isFinite(om)) elevGrid[row * cols + col] = om;
+    }
+  }
+  return true;
+}
+
 async function fillElevGridFromOpenMeteo(elevGrid, cols, rows, bb) {
   const batch = 40;
   const tasks = [];
@@ -2157,8 +2366,8 @@ async function fillElevGridFromOpenMeteo(elevGrid, cols, rows, bb) {
   }
   for (let off = 0; off < tasks.length; off += batch) {
     const chunk = tasks.slice(off, off + batch);
-    const lats = chunk.map(t => bb.maxLat - (t.row / (rows - 1)) * (bb.maxLat - bb.minLat));
-    const lons = chunk.map(t => bb.minLon + (t.col / (cols - 1)) * (bb.maxLon - bb.minLon));
+    const lats = chunk.map(t => bb.maxLat - (t.row / Math.max(1, rows - 1)) * (bb.maxLat - bb.minLat));
+    const lons = chunk.map(t => bb.minLon + (t.col / Math.max(1, cols - 1)) * (bb.maxLon - bb.minLon));
     const elev = await fetchElevationsOpenMeteo(lats, lons);
     if (!elev) continue;
     chunk.forEach((t, j) => {
@@ -2166,15 +2375,39 @@ async function fillElevGridFromOpenMeteo(elevGrid, cols, rows, bb) {
       if (e != null && isFinite(e)) elevGrid[t.i] = e;
     });
   }
-  return elevGrid.some(v => isFinite(v));
+  for (let i = 0; i < elevGrid.length; i++) {
+    if (isFinite(elevGrid[i])) return true;
+  }
+  return false;
 }
 
 function terrariumTilesHaveData(elevTiles) {
   return Object.values(elevTiles).some(v => v && v.length);
 }
 
+async function fetchSlopeElevTiles(bb, zStart) {
+  let z = Math.min(zStart, TERRARIUM_MAX_ZOOM);
+  while (z >= 11) {
+    const tiles = tilesForSlopeBbox(bb, z, 64);
+    if (!tiles || !tiles.length) {
+      z--;
+      continue;
+    }
+    const elevTiles = {};
+    await Promise.all(tiles.map(async ([tz, tx, ty]) => {
+      elevTiles[tz + '/' + tx + '/' + ty] = await fetchTerrariumElevTile(tz, tx, ty);
+    }));
+    if (terrariumTilesHaveData(elevTiles)) return { elevTiles, z };
+    z--;
+  }
+  return null;
+}
+
 async function runLocalSlopeAnalysis(obj) {
-  if (_slopeRunning) return;
+  if (_slopeRunning) {
+    _slopePendingObj = obj;
+    return;
+  }
   const ring = analysisRegionLatLonRing(obj);
   if (!ring || ring.length < 3) {
     showHint(t('slope.needArea'));
@@ -2184,7 +2417,28 @@ async function runLocalSlopeAnalysis(obj) {
   showHint(t('slope.running'));
   try {
   const bb = bboxFromLatLonRing(ring);
-  const cols = 72, rows = 72;
+  const demPack = await fetchSlopeElevTiles(bb, slopeDemZoom(bb));
+  if (!demPack) {
+    const failStats = {
+      minElev: null, maxElev: null, avgSlope: null, p75Slope: null, maxSlope: null,
+      aspect: '—', areaM2: polygonAreaM2FromRing(ring), offline: true,
+    };
+    _slopeState.active = false;
+    _slopeState.objId = obj.id;
+    _slopeState.imageCanvas = null;
+    _slopeState.worldBounds = null;
+    _slopeState.clipWorld = null;
+    _slopeState.stats = failStats;
+    showSlopeResultsPanel(failStats);
+    showHint(t('slope.offline'));
+    return;
+  }
+  const { elevTiles, z } = demPack;
+  const latMid = (bb.minLat + bb.maxLat) * 0.5;
+  const mpd = demMetersPerPixel(z, latMid);
+  const n = slopeNativeGridDims(bb, z);
+  const cols = n;
+  const rows = n;
   const wTL = latLonToWorld(bb.maxLat, bb.minLon);
   const wBR = latLonToWorld(bb.minLat, bb.maxLon);
   const worldBounds = { minX: wTL.x, minY: wTL.y, maxX: wBR.x, maxY: wBR.y, w: wBR.x - wTL.x, h: wBR.y - wTL.y };
@@ -2196,49 +2450,15 @@ async function runLocalSlopeAnalysis(obj) {
   const aspectBins = new Array(8).fill(0);
   const elevGrid = new Float32Array(cols * rows);
   elevGrid.fill(NaN);
-  let openMeteoOk = false;
-  if (navigator.onLine) {
-    openMeteoOk = await fillElevGridFromOpenMeteo(elevGrid, cols, rows, bb);
-  }
-  const span = Math.max(bb.maxLat - bb.minLat, bb.maxLon - bb.minLon);
-  let z = 14;
-  if (span > 0.08) z = 11;
-  else if (span > 0.025) z = 12;
-  else if (span > 0.008) z = 13;
-  const elevTiles = {};
-  if (navigator.onLine) {
-    const tl = latLonToTileXY(bb.maxLat, bb.minLon, z);
-    const br = latLonToTileXY(bb.minLat, bb.maxLon, z);
-    const tiles = [];
-    for (let tx = tl.x; tx <= br.x; tx++) {
-      for (let ty = tl.y; ty <= br.y; ty++) {
-        tiles.push([z, tx, ty]);
-        if (tiles.length > 20) break;
-      }
-      if (tiles.length > 20) break;
-    }
-    await Promise.all(tiles.map(async ([tz, tx, ty]) => {
-      const elev = await fetchTerrariumElevTile(tz, tx, ty);
-      elevTiles[tz + '/' + tx + '/' + ty] = elev;
-    }));
-    if (terrariumTilesHaveData(elevTiles)) {
-      for (let row = 0; row < rows; row++) {
-        for (let col = 0; col < cols; col++) {
-          const lat = bb.maxLat - (row / (rows - 1)) * (bb.maxLat - bb.minLat);
-          const lon = bb.minLon + (col / (cols - 1)) * (bb.maxLon - bb.minLon);
-          const e0 = sampleElevAtLatLon(elevTiles, z, lat, lon);
-          if (e0 != null && isFinite(e0)) elevGrid[row * cols + col] = e0;
-        }
-      }
+  for (let row = 0; row < rows; row++) {
+    for (let col = 0; col < cols; col++) {
+      const lat = bb.maxLat - (row / (rows - 1)) * (bb.maxLat - bb.minLat);
+      const lon = bb.minLon + (col / (cols - 1)) * (bb.maxLon - bb.minLon);
+      const e0 = sampleElevAtLatLon(elevTiles, z, lat, lon);
+      if (e0 != null) elevGrid[row * cols + col] = e0;
     }
   }
-  if (!openMeteoOk) {
-    let missing = 0;
-    for (let i = 0; i < elevGrid.length; i++) if (isNaN(elevGrid[i])) missing++;
-    if (missing > elevGrid.length * 0.2 && navigator.onLine) {
-      await fillElevGridFromOpenMeteo(elevGrid, cols, rows, bb);
-    }
-  }
+  const slopeSamples = [];
   for (let row = 0; row < rows; row++) {
     for (let col = 0; col < cols; col++) {
       const lat = bb.maxLat - (row / (rows - 1)) * (bb.maxLat - bb.minLat);
@@ -2252,12 +2472,13 @@ async function runLocalSlopeAnalysis(obj) {
       if (e0 == null || isNaN(e0)) { img.data[idx + 3] = 0; continue; }
       minElev = Math.min(minElev, e0);
       maxElev = Math.max(maxElev, e0);
-      const { deg, aspect: asp } = slopeDegAspectFromElevGrid(elevGrid, row, col, rows, cols, bb);
+      const { deg, aspect: asp } = slopeDegAspectFromElevGrid(elevGrid, row, col, rows, cols, bb, mpd, mpd);
       if (!isFinite(deg)) { img.data[idx + 3] = 0; continue; }
       const rgb = slopeColorRgb(deg);
       img.data[idx] = rgb[0]; img.data[idx + 1] = rgb[1]; img.data[idx + 2] = rgb[2];
       img.data[idx + 3] = 255;
       sumSlope += deg; maxSlope = Math.max(maxSlope, deg); nSlope++;
+      slopeSamples.push(deg);
       if (isFinite(asp)) aspectBins[Math.round(asp / 45) % 8]++;
     }
   }
@@ -2265,10 +2486,12 @@ async function runLocalSlopeAnalysis(obj) {
   let domAspect = 0;
   aspectBins.forEach((v, i) => { if (v > aspectBins[domAspect]) domAspect = i; });
   const areaM2 = polygonAreaM2FromRing(ring);
+  slopeSamples.sort((a, b) => a - b);
   const stats = {
     minElev: isFinite(minElev) ? minElev : null,
     maxElev: isFinite(maxElev) ? maxElev : null,
     avgSlope: nSlope ? sumSlope / nSlope : null,
+    p75Slope: nSlope ? slopePercentile(slopeSamples, 0.75) : null,
     maxSlope: nSlope ? maxSlope : null,
     aspect: nSlope ? aspectLabel(domAspect * 45) : '—',
     areaM2,
@@ -2288,7 +2511,7 @@ async function runLocalSlopeAnalysis(obj) {
   } catch (err) {
     console.warn('slope analysis failed', err);
     const failStats = {
-      minElev: null, maxElev: null, avgSlope: null, maxSlope: null,
+      minElev: null, maxElev: null, avgSlope: null, p75Slope: null, maxSlope: null,
       aspect: '—', areaM2: polygonAreaM2FromRing(ring), offline: true,
     };
     _slopeState.active = false;
@@ -2301,7 +2524,23 @@ async function runLocalSlopeAnalysis(obj) {
     showHint(t('slope.offline'));
   } finally {
     _slopeRunning = false;
+    const pending = _slopePendingObj;
+    _slopePendingObj = null;
+    if (pending && pending.id !== obj?.id) {
+      setTimeout(() => { runLocalSlopeAnalysis(pending).catch(() => {}); }, 0);
+    }
   }
+}
+
+function scheduleCircleSlopeAnalysis(obj) {
+  if (!obj || obj.type !== 'circle') return;
+  clearTimeout(_slopeDebounceTimer);
+  _slopeDebounceTimer = setTimeout(() => {
+    _slopeDebounceTimer = null;
+    updateFieldAnalysisActions(obj);
+    showHint(t('hint.slopeAfterCircle'));
+    runLocalSlopeAnalysis(obj).catch(() => showHint(t('slope.offline')));
+  }, 380);
 }
 
 function polygonAreaM2FromRing(ring) {
@@ -2382,9 +2621,12 @@ function renderSlopeStatsPanel(stats) {
     t('slope.minElev') + ': ' + (stats.minElev != null ? Math.round(stats.minElev) + ' m' : '—') + '<br>' +
     t('slope.maxElev') + ': ' + (stats.maxElev != null ? Math.round(stats.maxElev) + ' m' : '—') + '<br>' +
     t('slope.avgSlope') + ': ' + formatSlopeStatValue(stats.avgSlope, '°') + '<br>' +
+    t('slope.p75Slope') + ': ' + formatSlopeStatValue(stats.p75Slope, '°') + '<br>' +
     t('slope.maxSlope') + ': ' + formatSlopeStatValue(stats.maxSlope, '°') + '<br>' +
     t('slope.aspect') + ': ' + escapeHtml(stats.aspect || '—') + '<br>' +
-    t('slope.area') + ': ' + formatAreaReport(stats.areaM2 || 0);
+    t('slope.area') + ': ' + formatAreaReport(stats.areaM2 || 0) +
+    '<p class="field-slope-dem-note" style="margin:8px 0 0;font-size:11px;opacity:.75;">' +
+    escapeHtml(t('slope.demNote')) + '</p>';
 }
 
 function renderSlopeOverlay() {
@@ -2563,9 +2805,6 @@ function clearGpsGuidance() {
   _gpsGuidanceBearingSmooth = null;
   _gpsGuidanceDistSmooth = null;
   hideFieldMapContextMenu();
-  ensureFieldLiveLocationFollow();
-  const g = getGpsDisplayFix();
-  if (g && fieldLiveLocationLocked()) setMapCenter(g.lat, g.lon);
   updateGpsHud();
   scheduleRender();
 }
@@ -3100,10 +3339,7 @@ function fieldSuspendGpsFollowForDrawing() {
 }
 
 function fieldResumeGpsFollowAfterDrawing() {
-  if (!fieldDrawingSessionActive() && fieldLiveLocationLocked()) {
-    _mapBrowseMode = false;
-    ensureFieldLiveLocationFollow();
-  }
+  /* Harita kullanıcı pan/zoom konumunda kalsın — canlı takip yalnızca 📍 ile */
 }
 
 function fieldLiveLocationLocked() {
@@ -3123,12 +3359,13 @@ function resumeLiveMapFollow() {
     startFieldGpsSession();
     return;
   }
-  ensureFieldLiveLocationFollow();
+  _gpsFollow = true;
+  document.getElementById('btn-gps-follow')?.classList.add('active');
+  document.getElementById('btn-map-locate')?.classList.add('active');
   const g = getGpsDisplayFix();
   if (g) {
     _gpsLastPanTs = 0;
-    setMapCenter(g.lat, g.lon);
-    scheduleRender();
+    zoomMapToFieldLiveLocation(g.lat, g.lon);
   }
   updateGpsHud();
 }
@@ -3215,17 +3452,12 @@ function ensureGpsMotionLoop() {
       updateGpsTrackHud();
     }
     if (_gpsFollow && _fieldGpsDisplay && !_mapBrowseMode && !fieldDrawingSessionActive()) {
-      const followA = (fieldLiveLocationLocked() && _gpsMoveState === GPS_MOVE.STATIONARY)
+      const followA = _gpsMoveState === GPS_MOVE.STATIONARY
         ? 1
         : (_gpsMoveState !== GPS_MOVE.STATIONARY ? gpsAdaptiveParams(_gpsMoveState).follow : 0);
       if (followA > 0) {
-        const dLat = _fieldGpsDisplay.lat - S.mapCenter.lat;
-        const dLon = _fieldGpsDisplay.lon - S.mapCenter.lon;
-        if (Math.abs(dLat) > 1e-8 || Math.abs(dLon) > 1e-8) {
-          S.mapCenter.lat += dLat * followA;
-          S.mapCenter.lon += dLon * followA;
-          moved = true;
-        }
+        panViewportToLatLon(_fieldGpsDisplay.lat, _fieldGpsDisplay.lon, followA);
+        moved = true;
       }
     }
     if (_gpsGuidanceActive && _gpsTarget) {
@@ -3976,7 +4208,29 @@ const PLAN_GML_CONTAINER_TYPES = new Set([
 const PLAN_GML_TIP_KEYS = [
   'CalismaTip', 'TurizmTip', 'AcikYesilTip', 'EnerjiTesisTip', 'KonutTip', 'TicaretTip',
   'SanayiTip', 'EgitimTesisTip', 'AfetTip',
+  'TarimTip', 'DogalKarakterTip', 'MeraSinif', 'SitTip', 'SuYuzeyiTip', 'EnerjiTip',
 ];
+/** CDP GML'de alt tip alanı boş gelen özellikler → MPYY tip anahtarı. */
+const PLAN_GML_CDP_FEATURE_DEFAULT_TIP = {
+  Orman: 'OrmanAlani',
+  KentselGelismeKonut: 'KentselGelismeAlani',
+  KentselYerlesik: 'KentselMeskunAlan',
+  Mera: 'MeraAlani',
+  TercihliKullanimBolgesi: 'TercihliKullanimBolgesi',
+};
+/** Harita üstü kısa kodlar (MPYY sembol yoksa). */
+const PLAN_GML_TIP_SHORT = {
+  TurizmBolgesi: 'T-Böl', TarimAlani: 'Tarım', Zeytinlik: 'Zeyt', SulamaAlani: 'Sulama',
+  OrganikTarimVeHayvancilikAlani: 'O-Tarım', OrmanAlani: 'Orman',
+  DogalKarakteriKorunacakAlan: 'D-Krk', KentselGelismeAlani: 'K-Gel',
+  KentselMeskunAlan: 'K-Yrl', MeraAlani: 'Mera', TercihliKullanimBolgesi: 'T-Kul',
+  '1DereceArkeolojikSit': 'A-1', '2DereceArkeolojikSit': 'A-2', '3DereceArkeolojikSit': 'A-3',
+  '1DereceDogalSit': 'D-1', '2DereceDogalSit': 'D-2', '3DereceDogalSit': 'D-3',
+  OtelAlani: 'Otel', GunubirlikTesisAlani: 'Gün', Park: 'Park',
+  TicaretTurizmAlani: 'T-Tic', TicaretAlani: 'Tic', KonutAlani: 'Kon',
+};
+const PLAN_GML_LABEL_SCREEN_PX = 10;
+const PLAN_GML_LABEL_MIN_POLY_PX = 48;
 const PLAN_GML_STYLES = {
   _default: { color: '#546e7a', fillColor: 'transparent', strokeWidth: 2, hatchPattern: 'none', noFill: true },
   PlanSiniri: { color: '#0d47a1', fillColor: 'transparent', strokeWidth: 3.5, hatchPattern: 'none', noFill: true },
@@ -4005,6 +4259,27 @@ const PLAN_GML_STYLES = {
   AdaKenari: { color: '#546e7a', fillColor: 'transparent', strokeWidth: 1.8, hatchPattern: 'none', lineStyle: 'dashed', noFill: true },
   YolCizgisi: { color: '#37474f', strokeWidth: 2.5, hatchPattern: 'none', noFill: true },
   MeclisKarariAlani: { color: '#1565c0', fillColor: 'rgba(21,101,192,0.15)', strokeWidth: 2, hatchPattern: 'none' },
+  TurizmBolgesi: { color: '#ef6c00', fillColor: 'rgba(255,115,0,0.72)', strokeWidth: 2, hatchPattern: 'stamp', hatchColor: '#212121' },
+  Tarim: { color: '#558b2f', fillColor: 'rgba(233,250,190,0.72)', strokeWidth: 2, hatchPattern: 'horizontal', hatchColor: '#33691e' },
+  TarimAlani: { color: '#558b2f', fillColor: 'rgba(233,250,190,0.72)', strokeWidth: 2, hatchPattern: 'horizontal', hatchColor: '#33691e' },
+  Zeytinlik: { color: '#6d8c3e', fillColor: 'rgba(233,250,190,0.68)', strokeWidth: 2, hatchPattern: 'horizontal', hatchColor: '#33691e' },
+  ZeytinlikAlan: { color: '#6d8c3e', fillColor: 'rgba(233,250,190,0.68)', strokeWidth: 2, hatchPattern: 'horizontal', hatchColor: '#33691e' },
+  SulamaAlani: { color: '#0277bd', fillColor: 'rgba(115,223,235,0.45)', strokeWidth: 2, hatchPattern: 'horizontal', hatchColor: '#01579b' },
+  OrganikTarimVeHayvancilikAlani: { color: '#7cb342', fillColor: 'rgba(220,237,200,0.65)', strokeWidth: 2, hatchPattern: 'horizontal', hatchColor: '#33691e' },
+  Orman: { color: '#1b5e20', fillColor: 'rgba(34,139,34,0.62)', strokeWidth: 2, hatchPattern: 'vertical', hatchColor: '#1b5e20' },
+  OrmanAlani: { color: '#1b5e20', fillColor: 'rgba(34,139,34,0.62)', strokeWidth: 2, hatchPattern: 'vertical', hatchColor: '#1b5e20' },
+  DogalKarakter: { color: '#689f38', fillColor: 'rgba(180,215,158,0.68)', strokeWidth: 2, hatchPattern: 'diagonal', hatchColor: '#33691e' },
+  DogalKarakteriKorunacakAlan: { color: '#689f38', fillColor: 'rgba(180,215,158,0.68)', strokeWidth: 2, hatchPattern: 'diagonal', hatchColor: '#33691e' },
+  KentselGelismeKonut: { color: '#f9a825', fillColor: 'rgba(255,250,38,0.62)', strokeWidth: 2, hatchPattern: 'cross', hatchColor: '#f57f17' },
+  KentselGelismeAlani: { color: '#f9a825', fillColor: 'rgba(255,250,38,0.62)', strokeWidth: 2, hatchPattern: 'cross', hatchColor: '#f57f17' },
+  KentselYerlesik: { color: '#6d4c41', fillColor: 'rgba(140,84,26,0.55)', strokeWidth: 2, hatchPattern: 'cross', hatchColor: '#4e342e' },
+  KentselMeskunAlan: { color: '#6d4c41', fillColor: 'rgba(140,84,26,0.55)', strokeWidth: 2, hatchPattern: 'cross', hatchColor: '#4e342e' },
+  Mera: { color: '#a1887f', fillColor: 'rgba(205,170,125,0.55)', strokeWidth: 2, hatchPattern: 'dots', hatchColor: '#5d4037' },
+  MeraAlani: { color: '#a1887f', fillColor: 'rgba(205,170,125,0.55)', strokeWidth: 2, hatchPattern: 'dots', hatchColor: '#5d4037' },
+  SitAlanlari: { color: '#8e24aa', fillColor: 'rgba(186,104,200,0.35)', strokeWidth: 2, hatchPattern: 'cross', hatchColor: '#6a1b9a' },
+  SuYuzeyi: { color: '#0288d1', fillColor: 'rgba(115,223,235,0.55)', strokeWidth: 2, hatchPattern: 'none' },
+  TercihliKullanimBolgesi: { color: '#7b1fa2', fillColor: 'rgba(156,39,176,0.42)', strokeWidth: 2, hatchPattern: 'grid', hatchColor: '#4a148c' },
+  EnerjiUretim: { color: '#fbc02d', fillColor: 'rgba(255,235,59,0.48)', strokeWidth: 2, hatchPattern: 'cross', hatchColor: '#f57f17' },
 };
 /** PlanGML dosyalarında TaramaTip yok — MPYY gösterim kodları tip alanından türetilir (mm @ 1:1000). */
 const PLAN_GML_TIP_TARAMA = {
@@ -4055,6 +4330,17 @@ const PLAN_GML_MPY_LAYER_MAP = {
   EkoTurizmKirsalTurizmTesisAlani: 'Eko / Kırsal Turizm',
   TrafoAlani: 'Trafo Alanı',
   EnerjiDagitimDepolama: 'Enerji Dağıtım / Depolama',
+  Tarim: 'Tarım Alanı',
+  Orman: 'Orman Alanı',
+  DogalKarakter: 'Doğal Karakter',
+  KentselGelismeKonut: 'Kentsel Gelişme Konut',
+  KentselYerlesik: 'Kentsel Yerleşik',
+  Mera: 'Mera',
+  SitAlanlari: 'Sit Alanı',
+  SuYuzeyi: 'Su Yüzeyi',
+  TercihliKullanimBolgesi: 'Tercihli Kullanım Bölgesi',
+  EnerjiUretim: 'Enerji Üretim',
+  TurizmBolgesi: 'Turizm Bölgesi',
 };
 /** Bilinmeyen alt tip → ana MPYY stili. */
 const PLAN_GML_TIP_ALIASES = {
@@ -4356,7 +4642,53 @@ const PLAN_GML_TIP_BY_FEATURE = {
   KonutAlani: 'KonutTip',
   TicaretAlani: 'TicaretTip',
   SanayiAlani: 'CalismaTip',
+  Tarim: 'TarimTip',
+  DogalKarakter: 'DogalKarakterTip',
+  Mera: 'MeraSinif',
+  SitAlanlari: 'SitTip',
+  SuYuzeyi: 'SuYuzeyiTip',
+  EnerjiUretim: 'EnerjiTip',
+  AfetTehlikeliAlanlar: 'AfetTip',
 };
+
+function planGmlCdpDefaultTip(featureType) {
+  const ft = planGmlNormalizeFeatureType(featureType);
+  return PLAN_GML_CDP_FEATURE_DEFAULT_TIP[ft] || '';
+}
+
+function inferPlanGmlPlanLevel(text, fileName) {
+  const scale = inferPlanGmlProjectScale(text, fileName);
+  if (scale && typeof MpyyPlanGmlCatalog !== 'undefined') {
+    return MpyyPlanGmlCatalog.resolvePlanLevel(scale);
+  }
+  const raw = String(text || '');
+  if (/cdp\.v\.\d/i.test(raw)) return 'CDP';
+  if (/nip\.v\.\d/i.test(raw)) return 'NIP';
+  if (/uip\.v\.\d/i.test(raw)) return 'UIP';
+  return null;
+}
+
+function planGmlResolvePlanLevels(props) {
+  const out = [];
+  const meta = props?.planGmlLevel;
+  if (meta) out.push(meta);
+  if (typeof MpyyPlanGmlCatalog !== 'undefined') {
+    const fromScale = MpyyPlanGmlCatalog.resolvePlanLevel(S.projectScale || 1000);
+    if (!out.includes(fromScale)) out.push(fromScale);
+  }
+  for (const L of ['CDP', 'NIP', 'UIP']) {
+    if (!out.includes(L)) out.push(L);
+  }
+  return out;
+}
+
+function planGmlIsGenericAdi(adi) {
+  const u = String(adi || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/İ/g, 'I').replace(/ı/g, 'i').toUpperCase().trim();
+  if (!u) return true;
+  if (u.length > 12) return true;
+  return /^(TURIZM|TARIM|ORMAN|KENTSEL|DOGAL|MERA|SIT|SU[\s-]?YUZEY|ACIK[\s-]?YESIL|TERCIHLI|ENERJI|AFET)/.test(u);
+}
 
 function planGmlResolveTip(props, featureType) {
   if (!props) return '';
@@ -4371,6 +4703,8 @@ function planGmlResolveTip(props, featureType) {
     const v = String(props[PLAN_GML_TIP_KEYS[i]] || '').trim();
     if (v) return v;
   }
+  const def = planGmlCdpDefaultTip(ft);
+  if (def) return def;
   return '';
 }
 
@@ -4411,20 +4745,24 @@ function planGmlResolvePresentation(featureType, props) {
   const mPerPx = typeof pxToMeters === 'function' ? pxToMeters(1) : null;
 
   if (typeof MpyyPlanGmlCatalog !== 'undefined' && MpyyPlanGmlCatalog.isReady()) {
-    const planLevel = MpyyPlanGmlCatalog.resolvePlanLevel(S.projectScale || 1000);
+    const planLevels = planGmlResolvePlanLevels(props);
 
-    if (planGmlIsOutlineOnly(ft) || planGmlIsOutlineOnly(tip)) {
-      const brec = MpyyPlanGmlCatalog.lookupBoundary(ft, props || {}, planLevel);
-      if (brec) {
-        return MpyyPlanGmlCatalog.boundaryPresentationFromRecord(brec, S.projectScale, mPerPx);
+    for (let li = 0; li < planLevels.length; li++) {
+      const planLevel = planLevels[li];
+
+      if (planGmlIsOutlineOnly(ft) || planGmlIsOutlineOnly(tip)) {
+        const brec = MpyyPlanGmlCatalog.lookupBoundary(ft, props || {}, planLevel);
+        if (brec) {
+          return MpyyPlanGmlCatalog.boundaryPresentationFromRecord(brec, S.projectScale, mPerPx);
+        }
       }
-    }
 
-    let rec = MpyyPlanGmlCatalog.lookup(ft, tip, planLevel);
-    if (!rec && tip) rec = MpyyPlanGmlCatalog.lookup('', tip, planLevel);
-    if (!rec && props?.Adi) rec = MpyyPlanGmlCatalog.lookupByLabel(props.Adi, planLevel);
-    if (!rec && props?.PlanAdi) rec = MpyyPlanGmlCatalog.lookupByLabel(props.PlanAdi, planLevel);
-    if (rec) return MpyyPlanGmlCatalog.presentationFromRecord(rec);
+      let rec = MpyyPlanGmlCatalog.lookup(ft, tip, planLevel);
+      if (!rec && tip) rec = MpyyPlanGmlCatalog.lookup('', tip, planLevel);
+      if (!rec && props?.Adi) rec = MpyyPlanGmlCatalog.lookupByLabel(props.Adi, planLevel);
+      if (!rec && props?.PlanAdi) rec = MpyyPlanGmlCatalog.lookupByLabel(props.PlanAdi, planLevel);
+      if (rec) return MpyyPlanGmlCatalog.presentationFromRecord(rec);
+    }
   }
 
   if (planGmlIsOutlineOnly(ft) || planGmlIsOutlineOnly(tip)) {
@@ -4512,6 +4850,7 @@ function isPlanGmlImportObj(obj) {
 function planGmlStyleForObject(obj) {
   if (!isPlanGmlImportObj(obj)) return null;
   const attrs = planGmlInferProps(obj);
+  if (obj.metadata?.planGmlLevel) attrs.planGmlLevel = obj.metadata.planGmlLevel;
   const ft = obj.metadata?.planFeatureType || attrs.PlanFeatureType || '';
   return planGmlStyleForFeature(ft, attrs);
 }
@@ -4525,19 +4864,25 @@ function planGmlShortLabel(attrs, planFeatureType) {
   if (calisma === 'TicaretAlani') return 'TİC';
   if (calisma === 'KonutAlani') return 'KON';
   const adi = String(attrs.Adi || attrs.PlanAdi || '').trim();
-  const tip = String(attrs.TurizmTip || attrs.AcikYesilTip || attrs.KonutTip || '').trim();
+  const tip = String(
+    attrs.TurizmTip || attrs.TarimTip || attrs.DogalKarakterTip || attrs.SitTip
+    || attrs.AcikYesilTip || attrs.KonutTip || attrs.CalismaTip || '',
+  ).trim();
 
+  const planLevels = planGmlResolvePlanLevels(attrs);
   if (typeof MpyyPlanGmlCatalog !== 'undefined' && MpyyPlanGmlCatalog.isReady()) {
-    const planLevel = MpyyPlanGmlCatalog.resolvePlanLevel(S.projectScale || 1000);
-    const mpyyCode = MpyyPlanGmlCatalog.symbolCodeFor(ft, tip, adi, planLevel);
-    if (mpyyCode) return mpyyCode;
+    for (let i = 0; i < planLevels.length; i++) {
+      const mpyyCode = MpyyPlanGmlCatalog.symbolCodeFor(ft, tip, adi, planLevels[i]);
+      if (mpyyCode) return mpyyCode;
+    }
   }
 
+  if (tip && PLAN_GML_TIP_SHORT[tip]) return PLAN_GML_TIP_SHORT[tip];
   if (tip === 'OtelAlani' || /otel/i.test(adi)) return 'OTEL';
   if (tip === 'GunubirlikTesisAlani' || /günübirlik|gunubirlik/i.test(adi)) return 'G';
   if (tip === 'EkoTurizmKirsalTurizmTesisAlani' || /eko.*tur|kırsal.*tur/i.test(adi)) return 'EKO';
   if (tip === 'Park' || /^park$/i.test(adi)) return 'PARK';
-  if (adi.length >= 2 && adi.length <= 14) return adi.toUpperCase();
+  if (adi && !planGmlIsGenericAdi(adi) && adi.length >= 2 && adi.length <= 10) return adi.toUpperCase();
   return '';
 }
 
@@ -4609,7 +4954,9 @@ function refreshPlanGmlPresentation() {
     obj.metadata.source = 'plan-gml';
     obj.metadata.attributes = { ...(obj.metadata.attributes || {}), ...attrs };
     if (!obj.metadata.planFeatureType && attrs.PlanFeatureType) obj.metadata.planFeatureType = attrs.PlanFeatureType;
-    const ps = planGmlResolvePresentation(obj.metadata.planFeatureType || attrs.PlanFeatureType, attrs);
+    const styleAttrs = { ...attrs };
+    if (obj.metadata.planGmlLevel) styleAttrs.planGmlLevel = obj.metadata.planGmlLevel;
+    const ps = planGmlResolvePresentation(obj.metadata.planFeatureType || attrs.PlanFeatureType, styleAttrs);
     applyPlanGmlStyleToObject(obj, ps);
   });
 }
@@ -4636,7 +4983,7 @@ function planGmlReadFeatureProps(parentEl) {
   return gmlAttrs(parentEl);
 }
 
-function planGmlBuildMeta(f, layerName, isPlanGml) {
+function planGmlBuildMeta(f, layerName, isPlanGml, planGmlLevel) {
   const attrs = planGmlMergeAttributes(f);
   const meta = {
     source: isPlanGml ? 'plan-gml' : 'gml',
@@ -4646,6 +4993,7 @@ function planGmlBuildMeta(f, layerName, isPlanGml) {
     planLabel: f.planFeatureLabel || layerName,
     name: attrs.Adi || attrs.PlanAdi || f.planFeatureLabel || layerName,
   };
+  if (planGmlLevel) meta.planGmlLevel = planGmlLevel;
   return meta;
 }
 
@@ -5202,7 +5550,7 @@ function fitMapToLatLonBounds(b) {
   if (Math.abs(maxLon - minLon) < 1e-8) { minLon -= 0.002; maxLon += 0.002; }
   const dLat = (maxLat - minLat) * pad, dLon = (maxLon - minLon) * pad;
   minLat -= dLat; maxLat += dLat; minLon -= dLon; maxLon += dLon;
-  setMapCenter((minLat + maxLat) / 2, (minLon + maxLon) / 2);
+  S.mapCenter = { lat: (minLat + maxLat) / 2, lon: (minLon + maxLon) / 2 };
   const tl = latLonToWorld(maxLat, minLon);
   const br = latLonToWorld(minLat, maxLon);
   const ww = Math.max(20, Math.abs(br.x - tl.x));
@@ -5855,7 +6203,7 @@ function collectDxfPlanarPoints(entities) {
 function buildDxfCoordContext(entities) {
   const pts = collectDxfPlanarPoints(entities);
   if (!pts.length) {
-    return { mode: 'local', cx: 0, cy: 0, anchorLat: S.mapCenter.lat, anchorLon: S.mapCenter.lon };
+    return { mode: 'local', cx: 0, cy: 0, anchorLat: getGeoAnchor().lat, anchorLon: getGeoAnchor().lon };
   }
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
   pts.forEach(p => {
@@ -5874,8 +6222,8 @@ function buildDxfCoordContext(entities) {
   return {
     mode: 'local',
     cx, cy,
-    anchorLat: S.mapCenter.lat,
-    anchorLon: S.mapCenter.lon,
+    anchorLat: getGeoAnchor().lat,
+    anchorLon: getGeoAnchor().lon,
     minX, maxX, minY, maxY,
   };
 }
@@ -6132,6 +6480,58 @@ let _gmlFileCmOverride = null;
 /** Per-import E/N swap before TUREF reproject (axis-order recovery). */
 let _gmlFileSwapEN = false;
 
+function isTurefProjectedEpsg(epsg) {
+  return (epsg >= 7930 && epsg <= 7936)
+    || (epsg >= 5253 && epsg <= 5259);
+}
+
+/** CSB plan GML legacy EPSG:2303x — resmi anlamı ED50 / UTM zone (23035 = zone 35N). */
+function isCsbLegacyPlanEpsg(epsg) {
+  return epsg >= 23030 && epsg <= 23039;
+}
+
+/** CSB 2303x → TUREF TM band (EPSG etiketi sık hatalı; yalnızca TUREF yedek yolu için). */
+function csbLegacyEpsgToTurefCm(epsg, avgE, avgN, importName) {
+  if (!isCsbLegacyPlanEpsg(epsg)) return null;
+  const name = String(importName || '').toLowerCase()
+    .replace(/ğ/g, 'g').replace(/ü/g, 'u').replace(/ş/g, 's').replace(/ı/g, 'i').replace(/ö/g, 'o').replace(/ç/g, 'c');
+  if (/dikili|ismetpasa|bergama|edremit|ayvalik|candarli|foca|foça|aliaga|menemen|cesme|alacati|urla|seferihisar|tire|odemis/.test(name)) return 27;
+  if (avgN >= 4190000 && avgE >= 350000 && avgE < 520000) return 27;
+  if (avgN >= 4040000 && avgN < 4200000 && avgE >= 440000 && avgE < 620000) return 30;
+  if (avgN >= 4260000 && avgE >= 515000 && avgE < 650000) return 30;
+  return regionalTurefCmPrior(avgE, avgN);
+}
+
+function ed50UtmProj4String(zone) {
+  return '+proj=utm +zone=' + zone + ' +ellps=intl +towgs84=-87,-98,-121,0,0,0,0 +units=m +no_defs';
+}
+
+function ensureCsbLegacyPlanProjDefs() {
+  ensureGmlProjDefs();
+  if (typeof proj4 === 'undefined') return;
+  try {
+    for (let epsg = 23030; epsg <= 23039; epsg++) {
+      const code = 'EPSG:' + epsg;
+      if (!proj4.defs[code]) proj4.defs(code, ed50UtmProj4String(epsg - 23000));
+    }
+  } catch (e) {
+    console.warn('[GML] CSB legacy UTM defs', e);
+  }
+}
+
+/** CSB PlanGML EPSG:2303x — resmi ED50 / UTM (e-Plan / NetCAD ile uyumlu). */
+function csbLegacyPlanToWgs84(normE, normN, epsg) {
+  ensureCsbLegacyPlanProjDefs();
+  if (typeof proj4 === 'undefined') return null;
+  try {
+    const p = proj4('EPSG:' + epsg, 'EPSG:4326', [normE, normN]);
+    if (isFinite(p[0]) && isFinite(p[1])) return { lat: p[1], lon: p[0] };
+  } catch (err) {
+    console.warn('[GML] CSB legacy reproject', epsg, err);
+  }
+  return null;
+}
+
 function turefProj4String(cm) {
   return '+proj=tmerc +lat_0=0 +lon_0=' + cm + ' +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs';
 }
@@ -6150,7 +6550,7 @@ function normalizeTurefEN(valE, valN) {
 
 function detectTurefCm(e) {
   if (e < 350000) return 27;
-  if (e < 550000) return 30;
+  if (e < 520000) return 27;
   if (e < 650000) return 33;
   if (e < 750000) return 36;
   if (e < 850000) return 39;
@@ -6193,7 +6593,7 @@ function collectTurefSamplesFromFeats(feats, maxSamples = 24) {
     const f = feats[i];
     if (!f.nums || f.nums.length < 2) continue;
     const epsg = parseEpsgFromSrs(f.srs || '');
-    if (!looksLikeTurefEN(f.nums[0], f.nums[1]) && !(epsg >= 7930 && epsg <= 7936)) continue;
+    if (!looksLikeTurefEN(f.nums[0], f.nums[1]) && !isTurefProjectedEpsg(epsg) && !isCsbLegacyPlanEpsg(epsg)) continue;
     const norm = normalizeTurefEN(f.nums[0], f.nums[1]);
     samples.push({ e: norm.e, n: norm.n });
   }
@@ -6218,7 +6618,8 @@ const PLACE_GEO_HINTS = {
   cesme: { lat: 38.32, lon: 26.30 },
   izmir: { lat: 38.42, lon: 27.14 },
   kusadasi: { lat: 37.86, lon: 27.26 },
-  didim: { lat: 37.38, lon: 27.27 },
+  dikili: { lat: 39.07, lon: 26.89 },
+  ismetpasa: { lat: 39.08, lon: 26.90 },
   bodrum: { lat: 37.03, lon: 27.43 },
   antalya: { lat: 36.89, lon: 30.71 },
   burdur: { lat: 37.72, lon: 30.29 },
@@ -6259,13 +6660,20 @@ function regionalTurefCmPrior(avgE, avgN) {
   return detectTurefCm(avgE);
 }
 
-/** File-level TM band — reproj + bölge/dosya adı (GPS kullanılmaz). */
-function pickTurefCmForFile(samples, taggedEpsg, importName) {
+/** File-level TM band — koordinat + EPSG etiketi (dosya adı kullanılmaz). */
+function pickTurefCmForFile(samples, taggedEpsg) {
   if (!samples.length) return detectTurefCm(500000);
   const { avgE, avgN } = avgSampleEN(samples);
   const taggedCm = taggedEpsg ? turefCmFromEpsg(taggedEpsg) : null;
-  const geoHint = geoHintFromImportName(importName);
   const priorCm = regionalTurefCmPrior(avgE, avgN);
+  if (taggedCm != null) {
+    let ok = 0;
+    for (const { e, n: northing } of samples) {
+      const hit = turefReprojHit(e, northing, taggedCm);
+      if (hit && isInTurkeyBbox(hit.lat, hit.lon)) ok++;
+    }
+    if (ok >= Math.ceil(samples.length * 0.55)) return taggedCm;
+  }
   const cms = [27, 30, 33, 36, 39, 42, 45];
   const rated = [];
   for (const cm of cms) {
@@ -6291,8 +6699,8 @@ function pickTurefCmForFile(samples, taggedEpsg, importName) {
   for (const r of pool) {
     let score = r.reproj;
     score += Math.abs(r.cm - priorCm) * 10;
-    if (geoHint) score += geoHintDistDeg(r.lat, r.lon, geoHint) * 45;
-    if (ambiguous.length <= 1 && taggedCm && r.cm === taggedCm) score *= 0.96;
+    if (ambiguous.length <= 1 && taggedCm && r.cm === taggedCm) score *= 0.92;
+    if (!isInTurkeyBbox(r.lat, r.lon)) score += 500;
     if (score < bestScore) { bestScore = score; best = r; }
   }
   return best.cm;
@@ -6456,8 +6864,13 @@ function gmlToWgs84Raw(x, y, srs) {
   const epsg = parseEpsgFromSrs(srs);
   let ax = x, ay = y;
   if (_gmlFileSwapEN) { ax = y; ay = x; }
-  if ((epsg >= 7930 && epsg <= 7936) || (epsg >= 5253 && epsg <= 5259) || looksLikeTurefEN(ax, ay)) {
-    const r = turefENtoWgs84(ax, ay, null, srs);
+  const norm = normalizeTurefEN(ax, ay);
+  if (isCsbLegacyPlanEpsg(epsg)) {
+    const g = csbLegacyPlanToWgs84(norm.e, norm.n, epsg);
+    if (g) return g;
+  }
+  if (isTurefProjectedEpsg(epsg) || looksLikeTurefEN(norm.e, norm.n)) {
+    const r = turefENtoWgs84(norm.e, norm.n, _gmlFileCmOverride, srs);
     return { lat: r.lat, lon: r.lon };
   }
   if (!epsg || epsg === 4326) {
@@ -6607,6 +7020,16 @@ function detectPlanGml(doc, text) {
   return /xmlns:plan=["'][^"']*csb\.gov\.tr/i.test(raw)
     || /<(?:plan:)?FeatureCollection\b/i.test(raw) && /csb\.gov\.tr/i.test(raw)
     || /uip\.v\.\d/i.test(raw);
+}
+
+function inferPlanGmlProjectScale(text, fileName) {
+  const fn = String(fileName || '').toUpperCase();
+  const raw = String(text || '');
+  if (/100\s*000\s*CDP|CDP[\s_.-]*100\s*000|100000\s*CDP/i.test(fn)) return 100000;
+  if (/cdp\.v\.\d/i.test(raw) || /xsi:schemaLocation=["'][^"']*cdp\.v/i.test(raw)) return 100000;
+  if (/25000\s*NIP|NIP[\s_.-]*25000/i.test(fn)) return 25000;
+  if (/5000\s*NIP/i.test(fn)) return 5000;
+  return null;
 }
 
 function planGmlPropsFromTextBefore(text, index) {
@@ -7322,14 +7745,26 @@ async function gmlToImportObjects(text, fileName, bounds, debug, singleLayerId) 
   _gmlFileCmOverride = null;
   _gmlFileSwapEN = false;
   try {
+    const taggedEpsg = parseEpsgFromSrs(feats[0]?.srs || gmlDocumentDefaultSrs(doc, text));
+    const isCsbLegacyFile = isCsbLegacyPlanEpsg(taggedEpsg);
     const turefSamples = collectTurefSamplesFromFeats(feats);
-    if (turefSamples.length) {
-      const taggedEpsg = parseEpsgFromSrs(feats[0]?.srs || gmlDocumentDefaultSrs(doc, text));
-      _gmlFileCmOverride = pickTurefCmForFile(turefSamples, taggedEpsg, fileName);
+    if (!isCsbLegacyFile && turefSamples.length) {
+      _gmlFileCmOverride = pickTurefCmForFile(turefSamples, taggedEpsg);
     }
-    _gmlFileSwapEN = detectGmlFileCoordSwap(feats);
+    _gmlFileSwapEN = isCsbLegacyFile ? false : detectGmlFileCoordSwap(feats);
 
     const isPlanGml = debug.format === 'plan-gml';
+    const planGmlLevel = isPlanGml ? inferPlanGmlPlanLevel(text, fileName) : null;
+    if (isPlanGml) {
+      const inferredScale = inferPlanGmlProjectScale(text, fileName);
+      if (inferredScale && inferredScale !== S.projectScale) {
+        setProjectScale(inferredScale);
+        const scaleLabel = inferredScale >= 1000
+          ? `1:${Math.round(inferredScale / 1000)}.000`
+          : `1:${inferredScale}`;
+        showHint(`Plan ölçeği ${scaleLabel} olarak ayarlandı — tüm kullanım kararları görünür olmalı`);
+      }
+    }
     const fileSlug = importSlug(fileName.replace(/\.[^.]+$/i, ''));
     const objects = [];
     const defaultLayer = singleLayerId || ensureGmlLayer(isCityGml ? 'CityGML' : 'Özellikler', fileSlug);
@@ -7344,9 +7779,12 @@ async function gmlToImportObjects(text, fileName, bounds, debug, singleLayerId) 
         const layerName = f.layer || f.props?.name || (isPlanGml ? PLAN_GML_FALLBACK_LAYER : (isCityGml ? 'CityGML' : 'Özellikler'));
         const lid = singleLayerId || ensureGmlLayer(layerName, fileSlug);
         debug.gmlLayers.add(layerName);
-        const planStyle = isPlanGml ? planGmlStyleForFeature(f.planFeatureType, f.props) : null;
+        const styleProps = isPlanGml
+          ? { ...(f.props || {}), planGmlLevel: planGmlLevel || undefined }
+          : null;
+        const planStyle = isPlanGml ? planGmlStyleForFeature(f.planFeatureType, styleProps) : null;
         const meta = isPlanGml
-          ? planGmlBuildMeta(f, layerName, true)
+          ? planGmlBuildMeta(f, layerName, true, planGmlLevel)
           : {
             source: isCityGml ? 'citygml' : 'gml',
             attributes: typeof SpatialSecurity !== 'undefined'
@@ -7933,6 +8371,7 @@ function showFieldImportSheet() {
   document.getElementById('field-import-backdrop')?.classList.add('open');
   document.getElementById('field-import-sheet')?.classList.add('open');
   document.body.classList.add('field-import-open');
+  fieldUiRaise('field-import-sheet', { modal: true });
 }
 
 function closeFieldImportSheet() {
@@ -8029,12 +8468,14 @@ function serializeProjectSnapshot() {
     updatedAt: new Date().toISOString(),
     mapState: {
       center: { ...S.mapCenter },
+      geoAnchor: { ...getGeoAnchor() },
       basemap: S.basemap,
       tx: S.tx, ty: S.ty, scale: S.scale,
       showGrid: S.showGrid, snapGrid: S.snapGrid,
     },
     map: {
       center: { ...S.mapCenter },
+      geoAnchor: { ...getGeoAnchor() },
       basemap: S.basemap,
       tx: S.tx, ty: S.ty, scale: S.scale,
       showGrid: S.showGrid, snapGrid: S.snapGrid,
@@ -8063,6 +8504,8 @@ function applyProjectSnapshot(snap) {
   FIELD_PROJECT.name = snap.name || 'Gezi';
   FIELD_PROJECT.createdAt = snap.createdAt || snap.updatedAt || new Date().toISOString();
   const mapRef = snap.mapState || snap.map;
+  S.geoAnchor = mapRef?.geoAnchor ? { ...mapRef.geoAnchor }
+    : (mapRef?.center ? { ...mapRef.center } : (S.geoAnchor || S.mapCenter));
   S.mapCenter = mapRef?.center ? { ...mapRef.center } : S.mapCenter;
   S.basemap = mapRef?.basemap || 'satellite';
   if (FIELD_MODE && S.basemap !== 'satellite') S.basemap = 'satellite';
@@ -9650,6 +10093,7 @@ function showFieldExportSheet() {
   document.getElementById('field-export-backdrop')?.classList.add('open');
   document.getElementById('field-export-sheet')?.classList.add('open');
   document.body.classList.add('field-export-open');
+  fieldUiRaise('field-export-sheet', { modal: true });
 }
 
 async function offerFieldExport(opts) {
@@ -10600,7 +11044,13 @@ function closeFieldReportViewer() {
   const frame = document.getElementById('field-report-viewer-frame');
   const embed = document.getElementById('field-report-viewer-embed');
   const pdfPane = document.getElementById('field-report-viewer-pdf');
-  if (frame) { frame.removeAttribute('src'); frame.style.display = ''; }
+  if (frame) {
+    try { frame.contentWindow?.stop?.(); } catch (_) {}
+    frame.removeAttribute('src');
+    frame.removeAttribute('srcdoc');
+    frame.src = 'about:blank';
+    frame.style.display = '';
+  }
   if (embed) { embed.removeAttribute('src'); embed.style.display = 'none'; }
   if (pdfPane) { pdfPane.innerHTML = ''; pdfPane.classList.remove('open'); pdfPane.style.display = 'none'; }
   if (_fieldReportViewerUrl) {
@@ -10683,10 +11133,41 @@ async function openFieldReportViewerBlob(blob, title, pendingShare, viewKind) {
       const opened = window.open(url, '_blank');
       if (!opened) showHint(PA_LANG === 'tr' ? 'PDF açılamadı — Paylaş ile gönderin' : 'Could not open PDF — use Share');
       closeFieldReportViewer();
+    } else {
+      fieldUiRaise('field-report-viewer', { modal: true });
     }
     return;
   }
   if (pdfPane) { pdfPane.innerHTML = ''; pdfPane.style.display = 'none'; pdfPane.classList.remove('open'); }
+  const isHtml = viewKind === 'interactive' || viewKind === 'html' ||
+    (blob.type && String(blob.type).indexOf('html') >= 0);
+  if (isHtml) {
+    let html = '';
+    try {
+      html = pendingShare?.previewHtml || await blob.text();
+    } catch (_) {}
+    if (embed) { embed.removeAttribute('src'); embed.style.display = 'none'; }
+    if (frame) {
+      frame.style.display = 'block';
+      if (_fieldReportViewerUrl) {
+        try { URL.revokeObjectURL(_fieldReportViewerUrl); } catch (_) {}
+        _fieldReportViewerUrl = null;
+      }
+      frame.removeAttribute('src');
+      frame.removeAttribute('srcdoc');
+      if (html) {
+        frame.srcdoc = html;
+      } else {
+        _fieldReportViewerUrl = URL.createObjectURL(blob);
+        frame.src = _fieldReportViewerUrl;
+      }
+    }
+    document.getElementById('field-report-viewer-backdrop')?.classList.add('open');
+    document.getElementById('field-report-viewer')?.classList.add('open');
+    document.body.classList.add('field-report-viewer-open');
+    fieldUiRaise('field-report-viewer', { modal: true });
+    return;
+  }
   const url = URL.createObjectURL(blob);
   _fieldReportViewerUrl = url;
   if (embed) { embed.removeAttribute('src'); embed.style.display = 'none'; }
@@ -10694,19 +11175,23 @@ async function openFieldReportViewerBlob(blob, title, pendingShare, viewKind) {
   document.getElementById('field-report-viewer-backdrop')?.classList.add('open');
   document.getElementById('field-report-viewer')?.classList.add('open');
   document.body.classList.add('field-report-viewer-open');
+  fieldUiRaise('field-report-viewer', { modal: true });
 }
 
 async function shareFieldReportViewer() {
   const p = _fieldReportViewerPending;
   if (!p?.blob) return;
-  await offerFieldExport({
+  const exportOpts = {
     blob: p.blob,
     filename: p.filename,
     mimeType: p.mimeType,
     previewHtml: p.previewHtml || null,
     pdfBlob: p.kind === 'pdf' ? p.blob : null,
     kind: p.kind || 'file',
-  });
+  };
+  _fieldExportReturnToSheet = false;
+  closeFieldReportViewer();
+  await offerFieldExport(exportOpts);
 }
 
 async function openSavedProjectReport(rptId, kind) {
@@ -10726,12 +11211,10 @@ async function openSavedProjectReport(rptId, kind) {
   }
   if (kind === 'interactive' || kind === 'html') {
     const html = await blob.text();
-    const win = openReportPreview(html, null, FIELD_PROJECT.name, kind === 'interactive' ? 'interactive' : 'pdf');
-    if (!win) {
-      await openFieldReportViewerBlob(blob, fname, {
-        blob, filename: fname, mimeType: 'text/html', previewHtml: html, kind: kind === 'interactive' ? 'interactive' : 'pdf',
-      }, 'html');
-    }
+    await openFieldReportViewerBlob(blob, fname, {
+      blob, filename: fname, mimeType: 'text/html;charset=utf-8', previewHtml: html,
+      kind: kind === 'interactive' ? 'interactive' : 'file',
+    }, kind === 'interactive' ? 'interactive' : 'html');
     return;
   }
   await openFieldReportViewerBlob(blob, fname, { blob, filename: fname, mimeType: blob.type || 'application/octet-stream', kind: 'file' });
@@ -12007,8 +12490,7 @@ function updateGpsHud() {
     primaryBtn.classList.add('stop');
   }
   document.getElementById('btn-gps-follow')?.classList.toggle('active', _gpsFollow);
-  const liveLocateOn = _fieldGpsOn && (fieldLiveLocationLocked() ? _gpsFollow : (_gpsFollow || !!_fieldGpsFix));
-  document.getElementById('btn-map-locate')?.classList.toggle('active', liveLocateOn);
+  document.getElementById('btn-map-locate')?.classList.toggle('active', !!_gpsFollow);
   updateGpsTrackHud();
   updateGpsTestPanel();
 }
@@ -12052,13 +12534,8 @@ function onGpsPosition(pos) {
       accuracy: gpsSmoothDisplayAccuracy(acc),
       heading: _fieldGpsFix.heading, speed: _fieldGpsFix.speed, ts: _fieldGpsFix.ts, moveState: GPS_MOVE.WALKING };
     _gpsStationaryAnchor = { lat: _fieldGpsFix.lat, lon: _fieldGpsFix.lon };
-    if (fieldLiveLocationLocked()) {
-      ensureFieldLiveLocationFollow();
-      setMapCenter(_fieldGpsFix.lat, _fieldGpsFix.lon);
-    }
   }
   updateGpsMovementState(_fieldGpsFix);
-  if (fieldLiveLocationLocked()) ensureFieldLiveLocationFollow();
   ensureGpsMotionLoop();
   updateGpsHud();
   gpsTrackOnPosition(pos);
@@ -12140,7 +12617,6 @@ function ensureFieldGpsSessionActive(silent) {
   if (!_fieldGpsOn) {
     if (!startGpsWatch()) return false;
     startGpsCompassIfAllowed();
-    _gpsFollow = true;
     collapseGpsFieldHud();
     resetGpsHudInactivityTimer();
     started = true;
@@ -12161,7 +12637,6 @@ function ensureFieldGpsSessionActive(silent) {
 /** After hub / project open: request location permission, then keep GPS + follow on. */
 async function activateFieldLocationSession(silent) {
   if (!FIELD_MODE || !FIELD_PROJECT.id) return false;
-  _mapBrowseMode = false;
   if (typeof FieldPermissions !== 'undefined') {
     const ok = await FieldPermissions.request('location', {
       hintDenied: silent ? undefined : t('gps.err.denied'),
@@ -12169,12 +12644,7 @@ async function activateFieldLocationSession(silent) {
     if (!ok && FieldPermissions.isNative()) return false;
   }
   const started = ensureFieldGpsSessionActive(!!silent);
-  if (started || _fieldGpsOn) {
-    ensureFieldLiveLocationFollow();
-    const g = getGpsDisplayFix();
-    if (g) setMapCenter(g.lat, g.lon);
-    updateGpsHud();
-  }
+  if (started || _fieldGpsOn) updateGpsHud();
   return started || _fieldGpsOn;
 }
 
@@ -12192,8 +12662,6 @@ function startFieldGpsSession() {
         if (!ok && FieldPermissions.isNative()) return;
       }
       ensureFieldGpsSessionActive(false);
-      const g = getGpsDisplayFix();
-      if (g) setMapCenter(g.lat, g.lon);
     })();
   });
 }
@@ -12234,19 +12702,15 @@ function toggleGpsFollow() {
     startFieldGpsSession();
     return;
   }
-  if (fieldLiveLocationLocked()) {
-    resumeLiveMapFollow();
+  if (_gpsFollow && !_mapBrowseMode) {
+    pauseLiveMapFollow();
     updateGpsHud();
-    showHint(t('gps.followOn'));
+    showHint(t('gps.followOff'));
     return;
   }
-  _gpsFollow = !_gpsFollow;
-  if (_gpsFollow) {
-    const g = getGpsDisplayFix();
-    if (g) setMapCenter(g.lat, g.lon);
-  }
+  resumeLiveMapFollow();
   updateGpsHud();
-  showHint(_gpsFollow ? t('gps.followOn') : t('gps.followOff'));
+  showHint(t('gps.followOn'));
 }
 
 function centerMapToGps() {
@@ -12257,42 +12721,28 @@ function centerMapToGps() {
     else showHint(t('gps.hint.openFirst'));
     return;
   }
-  setMapCenter(g.lat, g.lon);
-  scheduleRender();
+  zoomMapToFieldLiveLocation(g.lat, g.lon);
   showHint(t('gps.hint.centered'));
 }
 
 function mapControlLocate() {
-  const btn = document.getElementById('btn-map-locate');
+  touchGpsHudActivity();
   if (!_fieldGpsOn) {
     startFieldGpsSession();
-    btn?.classList.add('active');
     showHint(t('gps.hint.liveOn'));
     return;
   }
-  if (fieldLiveLocationLocked()) {
-    resumeLiveMapFollow();
-    showHint(t('gps.hint.liveOn'));
+  const g = getGpsDisplayFix();
+  if (!g) {
+    showHint(t('gps.hint.pending'));
     return;
   }
-  if (_fieldGpsFix) {
-    _gpsFollow = !_gpsFollow;
-    updateGpsHud();
-    btn?.classList.toggle('active', _gpsFollow);
-    if (_gpsFollow) {
-      _gpsLastPanTs = 0;
-      setMapCenter(_fieldGpsFix.lat, _fieldGpsFix.lon);
-      showHint(t('gps.followOn'));
-    } else {
-      centerMapToGps();
-    }
-    scheduleRender();
-    return;
-  }
-  showHint(t('gps.hint.pending'));
+  resumeLiveMapFollow();
+  showHint(t('gps.hint.centered'));
 }
 
 function mapZoomStep(factor) {
+  if (FIELD_MODE) pauseLiveMapFollow();
   const r = canvas.getBoundingClientRect();
   const mx = r.width / 2;
   const my = r.height / 2;
@@ -12310,10 +12760,11 @@ function worldToClient(wx, wy) {
   return { x: r.left + S.tx + wx * S.scale, y: r.top + S.ty + wy * S.scale };
 }
 
-function accuracyWorldRadius(lat, accuracyM) {
+function accuracyWorldRadius(lat, accuracyM, lon) {
   if (!accuracyM || accuracyM <= 0) return 8 / S.scale;
-  const lon2 = S.mapCenter.lon + (accuracyM / (111320 * Math.cos(lat * Math.PI / 180)));
-  const w0 = latLonToWorld(lat, S.mapCenter.lon);
+  const refLon = (lon != null && isFinite(lon)) ? lon : getGeoAnchor().lon;
+  const lon2 = refLon + (accuracyM / (111320 * Math.cos(lat * Math.PI / 180)));
+  const w0 = latLonToWorld(lat, refLon);
   const w1 = latLonToWorld(lat, lon2);
   return Math.max(4 / S.scale, Math.hypot(w1.x - w0.x, w1.y - w0.y));
 }
@@ -12566,6 +13017,7 @@ function openNoteInfoSheet() {
   if (pop.parentElement !== document.body) document.body.appendChild(pop);
   pop.classList.add('open');
   document.body.classList.add('field-note-info-open');
+  fieldUiRaise('field-note-popup');
 }
 
 function closeNotePopup() {
@@ -12765,6 +13217,7 @@ function buildFieldNotesList() {
 
 function openFieldNotesSheet() {
   document.getElementById('field-notes-panel')?.classList.add('open');
+  fieldUiRaise('field-notes-panel');
 }
 
 function closeFieldNotesSheet() {
@@ -13393,8 +13846,7 @@ function playGpsTrackReplay(objId) {
     _gpsTrackReplay.u = u;
     _gpsTrackReplay.pos = lerpAlongTrackVerts(verts, u);
     if (_gpsTrackReplay.pos) {
-      S.mapCenter.lat += (_gpsTrackReplay.pos.lat - S.mapCenter.lat) * 0.11;
-      S.mapCenter.lon += (_gpsTrackReplay.pos.lon - S.mapCenter.lon) * 0.11;
+      panViewportToLatLon(_gpsTrackReplay.pos.lat, _gpsTrackReplay.pos.lon, 0.11);
     }
     scheduleRender();
     if (u < 1) _gpsTrackReplay.raf = requestAnimationFrame(tick);
@@ -13707,6 +14159,7 @@ function openFieldPermissionsPanel() {
 function openFieldPhotoSheet() {
   document.getElementById('field-photo-sheet')?.classList.add('open');
   document.body.classList.add('field-photo-sheet-open');
+  fieldUiRaise('field-photo-sheet');
 }
 
 function closeFieldPhotoSheet() {
@@ -13835,11 +14288,11 @@ function ensureRightPanelVisible() {
 async function openFieldPhotoVoiceSheet(objId) {
   const obj = S.objects.find(o => o.id === objId);
   if (!obj || obj.type !== 'field_photo') return;
-  ensureRightPanelVisible();
   normalizeFieldPhotoObject(obj);
   _fieldCtxPhotoId = objId;
   S.selectedIds = [objId];
   const sheet = document.getElementById('field-photo-voice-sheet');
+  if (sheet && sheet.parentElement !== document.body) document.body.appendChild(sheet);
   const thumbEl = document.getElementById('fpvs-thumb');
   const titleEl = document.getElementById('fpvs-title');
   if (titleEl) titleEl.textContent = obj.title || 'Fotoğraf';
@@ -13859,6 +14312,7 @@ async function openFieldPhotoVoiceSheet(objId) {
   if (fpvsDesc) fpvsDesc.value = descText;
   if (panelDesc) panelDesc.value = descText;
   sheet?.classList.add('open');
+  fieldUiRaise('field-photo-voice-sheet');
   closeFieldPhotoSheet();
   const b = { minLat: obj.lat, maxLat: obj.lat, minLon: obj.lon, maxLon: obj.lon, ok: true };
   fitMapToLatLonBounds(b);
@@ -13927,6 +14381,7 @@ async function openFieldPhotoEarthViewer(id) {
   ov._blobUrl = URL.createObjectURL(row.data);
   img.src = ov._blobUrl;
   ov.classList.add('open');
+  fieldUiRaise('field-photo-viewer');
   closeNotePopup();
   const b = { minLat: obj.lat, maxLat: obj.lat, minLon: obj.lon, maxLon: obj.lon, ok: true };
   fitMapToLatLonBounds(b);
@@ -14834,16 +15289,16 @@ function setFieldInteractionMode(mode, fromStylus) {
 function fieldActiveDrawTool() {
   if (!isFieldDrawTool(S.tool) || S.tool === 'select' || S.tool === 'field-note') return false;
   if (S.polyActive || S.plSession) return true;
-  if (S.drawing) return true;
-  if (FIELD_MODE && S.tool === 'circle') return true;
   if (S.selectedIds.length && S.tool === 'circle') return false;
   return true;
 }
 
-function fieldIsDragDrawPointerTool(pointerType) {
-  if (!FIELD_MODE || !fieldDrawingAllowed(pointerType)) return false;
-  return S.tool === 'circle' || S.tool === 'zone' || S.tool === 'arrow' ||
-    S.tool === 'freedraw' || S.tool === 'analysis';
+function fieldScheduleDrawDragRender() {
+  if (_fieldDrawDragRaf) return;
+  _fieldDrawDragRaf = requestAnimationFrame(() => {
+    _fieldDrawDragRaf = 0;
+    scheduleRender();
+  });
 }
 
 function fieldTapVertexTool() {
@@ -14851,11 +15306,16 @@ function fieldTapVertexTool() {
 }
 
 function fieldTapVertexPointer(pointerType) {
-  return pointerType === 'touch' || pointerType === 'pen';
+  return pointerType === 'touch' || pointerType === 'pen' || pointerType === 'mouse';
 }
 
-function fieldSuppressGhostMouse() {
-  return FIELD_MODE && _fieldLastPointerAt > 0 && (Date.now() - _fieldLastPointerAt) < FIELD_GHOST_MOUSE_MS;
+function fieldSuppressGhostMouse(e) {
+  if (!FIELD_MODE) return false;
+  if (S.drawing || S.panning || S.polyActive || S.plSession) return false;
+  if (fieldTapVertexTool()) return false;
+  const pt = (e && e.pointerType) || S._activePointerType;
+  if (pt && pt !== 'mouse') return false;
+  return _fieldLastPointerAt > 0 && (Date.now() - _fieldLastPointerAt) < FIELD_GHOST_MOUSE_MS;
 }
 
 function fieldAddDrawVertex(wp) {
@@ -14895,8 +15355,11 @@ function fieldStylusDrawMode() {
 
 function fieldDrawingAllowed(pointerType) {
   if (!FIELD_MODE) return true;
+  if (S.tool === 'select' || S.tool === 'info') {
+    return pointerType === 'pen' || pointerType === 'mouse' || pointerType === 'touch';
+  }
   if (fieldStylusDrawMode() && pointerType === 'pen') {
-    if (S.tool === 'select' || S.tool === 'info' || S.tool === 'field-note') return false;
+    if (S.tool === 'field-note') return false;
     return true;
   }
   if (fieldActiveDrawTool()) {
@@ -14912,6 +15375,7 @@ function fieldNavigationPointer(pointerType) {
   if (fieldStylusDrawMode() && pointerType === 'pen') return false;
   if (fieldActiveDrawTool()) return false;
   if (pointerType === 'touch') return true;
+  if (pointerType === 'mouse' && S.tool === 'select' && !S.drawing && !S.polyActive && !S.plSession) return true;
   if (FIELD_INTERACTION === 'finger' && pointerType !== 'pen') return true;
   if (FIELD_INTERACTION === 'pen' && pointerType === 'touch') return true;
   return false;
@@ -15627,6 +16091,7 @@ function fieldPointerDown(e) {
   _fieldPointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType });
   if (_fieldPointers.size === 2) {
     if (_fieldTouch?.drawVertex) _fieldTouch = null;
+    pauseLiveMapFollow();
     const pts = [..._fieldPointers.values()];
     _pinchDist0 = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
     _pinchScale0 = S.scale;
@@ -15646,20 +16111,6 @@ function fieldPointerDown(e) {
     clearTimeout(_fieldMapLongPressTimer);
     return true;
   }
-  if (fieldIsDragDrawPointerTool(e.pointerType)) {
-    try { e.preventDefault(); } catch (_) {}
-    _fieldTouch = {
-      id: e.pointerId,
-      x0: e.clientX, y0: e.clientY,
-      t0: Date.now(),
-      moved: false, panning: false, longPressed: false,
-      lastX: e.clientX, lastY: e.clientY,
-      drawDrag: true,
-    };
-    clearTimeout(_fieldMapLongPressTimer);
-    onMouseDown(_pe(e));
-    return true;
-  }
   if (fieldNavigationPointer(e.pointerType)) {
     if (S.tool === 'select' && !S.polyActive && !S.plSession) {
       const wp = clientToWorld(e.clientX, e.clientY);
@@ -15667,22 +16118,7 @@ function fieldPointerDown(e) {
         const o = S.objects[i];
         if (!isObjectSelectableInField(o)) continue;
         const p = unrotateForHit(o, wp.x, wp.y);
-        if (hitTest(o, p.x, p.y)) {
-          if (o.type === 'field_photo' || o.type === 'field_note') {
-            e.preventDefault?.();
-            _fieldTouch = {
-              id: e.pointerId,
-              x0: e.clientX, y0: e.clientY,
-              t0: Date.now(),
-              moved: false, panning: false, longPressed: false,
-              lastX: e.clientX, lastY: e.clientY,
-              tapObjId: o.id,
-            };
-            clearTimeout(_fieldMapLongPressTimer);
-            return true;
-          }
-          return false;
-        }
+        if (hitTest(o, p.x, p.y)) return false;
       }
     }
     _fieldTouch = {
@@ -15728,14 +16164,6 @@ function fieldPointerMove(e) {
     return true;
   }
   if (_fieldTouch && _fieldTouch.id === e.pointerId) {
-    if (_fieldTouch.drawDrag) {
-      _fieldTouch.moved = true;
-      _fieldTouch.lastX = e.clientX;
-      _fieldTouch.lastY = e.clientY;
-      _fieldPointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType });
-      onMouseMove(_pe(e));
-      return true;
-    }
     if (_fieldTouch.drawVertex) {
       const dx = e.clientX - _fieldTouch.x0;
       const dy = e.clientY - _fieldTouch.y0;
@@ -15783,14 +16211,10 @@ function fieldPointerUp(e, wp) {
   }
   clearTimeout(_fieldMapLongPressTimer);
   if (_fieldTouch && _fieldTouch.id === e.pointerId) {
-    if (_fieldTouch.drawDrag) {
-      onMouseUp(_pe(e));
-      _fieldTouch = null;
-      return true;
-    }
     if (_fieldTouch.drawVertex) {
-      const tap = !_fieldTouch.moved && !_fieldTouch.longPressed && (Date.now() - _fieldTouch.t0) < 480;
-      if (tap && !tryFieldDrawDoubleTap(wp)) fieldAddDrawVertex(wp);
+      if (!_fieldTouch.longPressed && !_fieldTouch.panning && (Date.now() - _fieldTouch.t0) < 600) {
+        if (!tryFieldDrawDoubleTap(wp)) fieldAddDrawVertex(wp);
+      }
       _fieldTouch = null;
       return true;
     }
@@ -15826,6 +16250,11 @@ function fieldTapSelect(wp, e) {
     return;
   }
   if (S.polyActive || S.plSession) return;
+  if (S.tool === 'info') {
+    fieldInfoToolPick(wp);
+    return;
+  }
+  if (S.tool !== 'select') return;
   if (_gpsTrackReplay.pos) {
     const w = latLonToWorld(_gpsTrackReplay.pos.lat, _gpsTrackReplay.pos.lon);
     if (Math.hypot(wp.x - w.x, wp.y - w.y) < 24 / S.scale) {
@@ -15861,7 +16290,7 @@ const S = {
 
   // Pen settings
   color:          '#e53935',
-  strokeWidth:    10,
+  strokeWidth:    2.5,
   opacity:        1,
   lineStyle:      'solid',
   lineDecoration: 'none',
@@ -15945,6 +16374,7 @@ const S = {
   basemap:     'none',  // 'none' | 'osm' | 'satellite' | 'topo'
   showPafta:   false,
   mapCenter:   { lat: 39.93, lon: 32.85 },  // Ankara default
+  geoAnchor:   { lat: 39.93, lon: 32.85 },  // fixed origin for world↔lat/lon (drawings)
 
   // History
   history: [[]],
@@ -16367,6 +16797,8 @@ function setGridSizeCm(cm) {
 function setProjectScale(scale) {
   S.projectScale = scale;
   _hatchPatternCache.clear();
+  const sel = document.getElementById('scale-selector');
+  if (sel && [...sel.options].some((o) => +o.value === scale)) sel.value = String(scale);
   refreshPlanGmlPresentation();
   updateScaleInfo();
   scheduleRender();
@@ -16526,17 +16958,29 @@ function geoRingCentroidWorldFlat(flatPts) {
   return { x: x / n, y: y / n };
 }
 
+function geoRingScreenSpanPx(flatPts) {
+  if (!flatPts || flatPts.length < 4) return 0;
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (let i = 0; i < flatPts.length; i += 2) {
+    minX = Math.min(minX, flatPts[i]);
+    maxX = Math.max(maxX, flatPts[i]);
+    minY = Math.min(minY, flatPts[i + 1]);
+    maxY = Math.max(maxY, flatPts[i + 1]);
+  }
+  return Math.max(maxX - minX, maxY - minY) * S.scale;
+}
+
 function renderPlanGmlMapLabel(text, wx, wy) {
   if (!text) return;
   const lines = String(text).split('\n').filter(Boolean);
   if (!lines.length) return;
-  const fs = Math.max(8, 12 / S.scale);
-  const lineGap = Math.max(1, 2 / S.scale);
+  const fs = PLAN_GML_LABEL_SCREEN_PX / S.scale;
+  const lineGap = 2 / S.scale;
   ctx.save();
   ctx.font = `700 ${fs}px Inter, sans-serif`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  const pad = Math.max(2, 4 / S.scale);
+  const pad = 3 / S.scale;
   let maxW = 0;
   lines.forEach(line => { maxW = Math.max(maxW, ctx.measureText(line).width); });
   const bw = maxW + pad * 2;
@@ -16544,7 +16988,7 @@ function renderPlanGmlMapLabel(text, wx, wy) {
   const top = wy - bh / 2;
   ctx.fillStyle = 'rgba(255,255,255,0.94)';
   ctx.strokeStyle = 'rgba(0,0,0,0.45)';
-  ctx.lineWidth = Math.max(0.8, 1.2 / S.scale);
+  ctx.lineWidth = 1 / S.scale;
   ctx.fillRect(wx - bw / 2, top, bw, bh);
   ctx.strokeRect(wx - bw / 2, top, bw, bh);
   ctx.fillStyle = '#111';
@@ -17205,7 +17649,8 @@ function renderImportObj(obj, sel) {
         && !obj._skipHatch
         && S.scale >= PLAN_GML_LABEL_MIN_SCALE) {
       const lblLines = planGmlMapLabelLines(planGmlInferProps(obj), obj.metadata?.planFeatureType);
-      if (lblLines.length) {
+      const polySpan = geoRingScreenSpanPx(ringPts);
+      if (lblLines.length && polySpan >= PLAN_GML_LABEL_MIN_POLY_PX) {
         const c = geoRingCentroidWorldFlat(ringPts);
         renderPlanGmlMapLabel(lblLines.join('\n'), c.x, c.y);
       }
@@ -18253,16 +18698,22 @@ let _snapX = 0, _snapY = 0;  // snap indicator coords (world space)
 // ═══════════════════════════════════════════════════════════════
 
 // ── Canvas world ↔ geographic conversions ─────────────────────
+function getGeoAnchor() {
+  const a = S.geoAnchor || S.mapCenter;
+  return (a && isFinite(a.lat) && isFinite(a.lon)) ? a : { lat: 39.93, lon: 32.85 };
+}
 function worldToLatLon(wx, wy) {
+  const ac = getGeoAnchor();
   const mpp = pxToMeters(1);
   const dlat = -wy * mpp / 111320;
-  const dlon = wx * mpp / (111320 * Math.cos(S.mapCenter.lat * Math.PI / 180));
-  return { lat: S.mapCenter.lat + dlat, lon: S.mapCenter.lon + dlon };
+  const dlon = wx * mpp / (111320 * Math.cos(ac.lat * Math.PI / 180));
+  return { lat: ac.lat + dlat, lon: ac.lon + dlon };
 }
 function latLonToWorld(lat, lon) {
+  const ac = getGeoAnchor();
   const mpp = pxToMeters(1);
-  const wy = -(lat - S.mapCenter.lat) * 111320 / mpp;
-  const wx = (lon - S.mapCenter.lon) * 111320 * Math.cos(S.mapCenter.lat * Math.PI / 180) / mpp;
+  const wy = -(lat - ac.lat) * 111320 / mpp;
+  const wx = (lon - ac.lon) * 111320 * Math.cos(ac.lat * Math.PI / 180) / mpp;
   return { x: wx, y: wy };
 }
 
@@ -18279,38 +18730,6 @@ function tileToLatLon(x, y, z) {
   const lon = x / n * 360 - 180;
   const lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * y / n))) * 180 / Math.PI;
   return { lat, lon };
-}
-
-// ── Inverse Transverse Mercator (TUREF → WGS84 lat/lon) ──────
-function inverseTM(easting, northing, cm) {
-  const k0 = 0.9996, a = 6378137, f = 1/298.257223563;
-  const e2 = 2*f - f*f;
-  const e1 = (1 - Math.sqrt(1-e2)) / (1 + Math.sqrt(1-e2));
-  const x = (easting - 500000) / k0;
-  const M = northing / k0;
-  const mu = M / (a * (1 - e2/4 - 3*e2**2/64 - 5*e2**3/256));
-  const phi1 = mu
-    + (3*e1/2 - 27*e1**3/32) * Math.sin(2*mu)
-    + (21*e1**2/16 - 55*e1**4/32) * Math.sin(4*mu)
-    + (151*e1**3/96) * Math.sin(6*mu)
-    + (1097*e1**4/512) * Math.sin(8*mu);
-  const sp = Math.sin(phi1), cp = Math.cos(phi1), tp = Math.tan(phi1);
-  const ep2 = e2/(1-e2);
-  const N1 = a / Math.sqrt(1 - e2*sp*sp);
-  const T1 = tp*tp, C1 = ep2*cp*cp;
-  const R1 = a*(1-e2) / Math.pow(1-e2*sp*sp, 1.5);
-  const D = x / N1;
-  const lat = phi1 - (N1*tp/R1) * (
-    D**2/2
-    - (5+3*T1+10*C1-4*C1*C1-9*ep2)*D**4/24
-    + (61+90*T1+298*C1+45*T1*T1-252*ep2-3*C1*C1)*D**6/720
-  );
-  const lon = (
-    D
-    - (1+2*T1+C1)*D**3/6
-    + (5-2*C1+28*T1-3*C1*C1+8*ep2+24*T1*T1)*D**5/120
-  ) / cp;
-  return { lat: lat*180/Math.PI, lon: cm + lon*180/Math.PI };
 }
 
 // ── Render OSM tiles ──────────────────────────────────────────
@@ -18536,8 +18955,48 @@ function togglePaftaGrid() {
   scheduleRender();
 }
 
-// ── Set map center (called from pafta parser or georef) ───────
-function setMapCenter(lat, lon, opts) {
+/** Pan viewport so a lat/lon stays under the map view center (does not move geo anchor). */
+/** UI zoom label is Math.round(S.scale * 100) + '%' — 0.8 → 80%. */
+const FIELD_LOCATE_TARGET_SCALE = 0.8;
+
+function zoomMapToFieldLiveLocation(lat, lon) {
+  if (lat == null || lon == null || !isFinite(lat) || !isFinite(lon)) return;
+  const targetScale = FIELD_LOCATE_TARGET_SCALE;
+  const w = latLonToWorld(lat, lon);
+  const topBar = getTopBarH();
+  const dock = FIELD_MODE ? getFieldDockH() : 0;
+  const viewH = Math.max(100, CH - topBar - dock - (FIELD_MODE ? 24 : 0));
+  const cx = CW / 2;
+  const cy = FIELD_MODE ? topBar + viewH / 2 : CH / 2;
+  S.scale = targetScale;
+  S.tx = cx - w.x * S.scale;
+  S.ty = cy - w.y * S.scale;
+  _basemapZoomState = { z: -1, ideal: -1 };
+  scheduleRender();
+}
+
+function panViewportToLatLon(lat, lon, alpha) {
+  if (lat == null || lon == null || !isFinite(lat) || !isFinite(lon)) return;
+  const w = latLonToWorld(lat, lon);
+  const topBar = getTopBarH();
+  const dock = FIELD_MODE ? getFieldDockH() : 0;
+  const viewH = Math.max(100, CH - topBar - dock - (FIELD_MODE ? 24 : 0));
+  const cx = CW / 2;
+  const cy = FIELD_MODE ? topBar + viewH / 2 : CH / 2;
+  const targetTx = cx - w.x * S.scale;
+  const targetTy = cy - w.y * S.scale;
+  const a = alpha >= 1 ? 1 : Math.max(0, Math.min(1, alpha));
+  if (a >= 1) {
+    S.tx = targetTx;
+    S.ty = targetTy;
+  } else if (a > 0) {
+    S.tx += (targetTx - S.tx) * a;
+    S.ty += (targetTy - S.ty) * a;
+  }
+}
+
+// ── Set geographic anchor (project load / georef — moves coordinate origin) ──
+function setGeoAnchor(lat, lon, opts) {
   if (!opts?.force && fieldDrawingSessionActive()) return;
   const georefSnaps = [];
   S.objects.forEach(o => {
@@ -18552,14 +19011,28 @@ function setMapCenter(lat, lon, opts) {
     }
   });
 
+  S.geoAnchor = { lat, lon };
   S.mapCenter = { lat, lon };
-  S.tx = CW / 2;
-  S.ty = CH / 2;
+  panViewportToLatLon(lat, lon, 1);
 
   georefSnaps.forEach(({ o, b }) => {
     o.corners = cornersFromWgs84Bounds(b);
   });
   scheduleRender();
+}
+
+/** Pan viewport to lat/lon — drawings stay geographically fixed (Field mode). */
+function navigateToLatLon(lat, lon, opts) {
+  if (!opts?.force && fieldDrawingSessionActive()) return;
+  S.mapCenter = { lat, lon };
+  panViewportToLatLon(lat, lon, 1);
+  scheduleRender();
+}
+
+// ── Set map center (called from pafta parser or georef) ───────
+function setMapCenter(lat, lon, opts) {
+  if (!FIELD_MODE || opts?.reanchor) setGeoAnchor(lat, lon, opts);
+  else navigateToLatLon(lat, lon, opts);
 }
 
 function renderGrid() {
@@ -18863,7 +19336,7 @@ function render(coordOpts) {
     ctx.translate(S.tx, S.ty);
     ctx.scale(S.scale, S.scale);
     const w = latLonToWorld(gpsDraw.lat, gpsDraw.lon);
-    const accR = accuracyWorldRadius(gpsDraw.lat, gpsDraw.accuracy);
+    const accR = accuracyWorldRadius(gpsDraw.lat, gpsDraw.accuracy, gpsDraw.lon);
     const lowConf = gpsDraw.moveState === GPS_MOVE.LOW || _gpsMoveState === GPS_MOVE.LOW;
     const statLock = gpsDraw.moveState === GPS_MOVE.STATIONARY || _gpsMoveState === GPS_MOVE.STATIONARY;
     ctx.fillStyle = lowConf ? 'rgba(230,126,34,0.12)' : 'rgba(26,115,232,0.14)';
@@ -19463,14 +19936,21 @@ function _pe(e) {
   };
 }
 canvas.addEventListener('pointerdown', e => {
-  if (e.pointerType === 'mouse') return;
+  if (e.pointerType === 'mouse') {
+    try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+    S._activePointerType = 'mouse';
+    if (fieldPointerDown(e)) return;
+    if (FIELD_MODE && fieldTapVertexTool() && fieldDrawingAllowed('mouse')) {
+      onMouseDown({ ..._pe(e), pointerType: 'mouse', button: 0, buttons: 1 });
+      return;
+    }
+    onMouseDown(_pe(e));
+    return;
+  }
   _fieldLastPointerAt = Date.now();
   try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
   S._activePointerType = e.pointerType;
-  if (fieldPointerDown(e)) {
-    try { e.preventDefault(); } catch (_) {}
-    return;
-  }
+  if (fieldPointerDown(e)) return;
   const pe = _pe(e);
   if (FIELD_MODE && fieldNavigationPointer(e.pointerType) && !fieldDrawingAllowed(e.pointerType)) {
     const wp = clientToWorld(pe.clientX, pe.clientY);
@@ -19479,13 +19959,27 @@ canvas.addEventListener('pointerdown', e => {
   onMouseDown(pe);
 });
 canvas.addEventListener('pointermove', e => {
-  if (e.pointerType === 'mouse') return;
+  if (e.pointerType === 'mouse') {
+    if (fieldPointerMove(e)) return;
+    onMouseMove(_pe(e));
+    return;
+  }
   if (fieldPointerMove(e)) return;
   if (FIELD_MODE && _fieldTouch) return;
   onMouseMove(_pe(e));
 });
 canvas.addEventListener('pointerup', e => {
-  if (e.pointerType === 'mouse') return;
+  if (e.pointerType === 'mouse') {
+    const pe = { ..._pe(e), pointerType: 'mouse', button: 0, buttons: 0 };
+    const wp = clientToWorld(pe.clientX, pe.clientY);
+    if (fieldPointerUp(e, wp)) {
+      try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
+      return;
+    }
+    onMouseUp(pe);
+    try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
+    return;
+  }
   const pe = _pe(e);
   const wp = clientToWorld(pe.clientX, pe.clientY);
   if (fieldPointerUp(e, wp)) {
@@ -19498,10 +19992,6 @@ canvas.addEventListener('pointerup', e => {
 });
 canvas.addEventListener('pointercancel', e => {
   if (e.pointerType === 'mouse') return;
-  if (_fieldTouch?.drawDrag && _fieldTouch.id === e.pointerId) {
-    onMouseUp(_pe(e));
-    _fieldTouch = null;
-  }
   _fieldPointers.delete(e.pointerId);
   _fieldTouch = null;
   S.panning = false;
@@ -19509,7 +19999,8 @@ canvas.addEventListener('pointercancel', e => {
 });
 
 function onMouseDown(e) {
-  if (fieldSuppressGhostMouse()) return;
+  if (fieldSuppressGhostMouse(e)) return;
+  if (FIELD_MODE && fieldTapVertexTool() && (e.pointerType || 'mouse') === 'mouse') return;
   e.preventDefault();
   S._activePointerType = e.pointerType || 'mouse';
   // Layout mode intercept (planning only)
@@ -19530,6 +20021,7 @@ function onMouseDown(e) {
       startFieldNotePlacement();
       return;
     }
+    if (S._activePointerType === 'touch' || S._activePointerType === 'pen') return;
   }
 
   // Close text editor if clicking outside it
@@ -19545,7 +20037,7 @@ function onMouseDown(e) {
   if (e.button === 1 || (e.button === 2 && LAYOUT.mode === 'off') || (e.button === 0 && e.altKey)) {
     S.panning = true; S.panLastX = e.clientX; S.panLastY = e.clientY;
     RenderCoordinator.beginInteraction('pan');
-    if (e.button === 2 && FIELD_MODE) disableGpsFollowFromPan();
+    disableGpsFollowFromPan();
     canvas.style.cursor = 'grabbing'; return;
   }
   if (e.button !== 0) return;
@@ -19726,8 +20218,7 @@ function onMouseDown(e) {
   // ERASER
   if (S.tool === 'eraser') return;
 
-  // Drag-draw tools
-  fieldSuspendGpsFollowForDrawing();
+  // Drag-draw tools (walk: touch → onMouseDown/Move/Up, no GPS suspend on press)
   S.drawing    = true;
   S.drawStartX = pt.x;
   S.drawStartY = pt.y;
@@ -19749,7 +20240,7 @@ function onMouseDown(e) {
 }
 
 function onMouseMove(e) {
-  if (fieldSuppressGhostMouse()) return;
+  if (fieldSuppressGhostMouse(e)) return;
   const r = canvas.getBoundingClientRect();
   // Layout mode intercept
   if (!fieldOff('layout') && LAYOUT.mode !== 'off' && layoutMouseMove(e.clientX - r.left, e.clientY - r.top)) return;
@@ -19891,7 +20382,8 @@ function onMouseMove(e) {
 }
 
 function onMouseUp(e) {
-  if (fieldSuppressGhostMouse()) return;
+  if (fieldSuppressGhostMouse(e)) return;
+  if (FIELD_MODE && fieldTapVertexTool() && (e.pointerType || 'mouse') === 'mouse') return;
   if (S.panning) {
     S.panning = false;
     canvas.style.cursor = getCursor();
@@ -19933,14 +20425,14 @@ function onMouseUp(e) {
       const tooSmall =
         (obj.type==='line'||obj.type==='arrow') && Math.hypot(obj.points[2]-obj.points[0],obj.points[3]-obj.points[1])<3 ||
         obj.type==='zone' && Math.abs(obj.points[2]-obj.points[0])<4 ||
-        obj.type==='circle' && obj.r < Math.max(3, 8 / S.scale) ||
+        obj.type==='circle' && obj.r < 3 ||
         obj.type==='freedraw' && obj.points.length<4;
       if (tooSmall) S.objects = S.objects.filter(o => o.id !== S.activeId);
       else {
         pushHistory();
         S.selectedIds = [obj.id];
         updateSelPanel(obj);
-        if (FIELD_MODE && obj.type === 'circle' && obj.r >= Math.max(8, 12 / S.scale)) {
+        if (FIELD_MODE && obj.type === 'circle' && obj.r >= 8) {
           updateFieldAnalysisActions(obj);
           showHint(t('hint.slopeAfterCircle'));
           runLocalSlopeAnalysis(obj).catch(() => showHint(t('slope.offline')));
@@ -19948,7 +20440,6 @@ function onMouseUp(e) {
       }
     }
     S.activeId = null;
-    fieldResumeGpsFollowAfterDrawing();
     scheduleRender();
   }
 }
@@ -20004,6 +20495,7 @@ function onDblClick(e) {
 
 function onWheel(e) {
   e.preventDefault();
+  if (FIELD_MODE) pauseLiveMapFollow();
   const r = canvas.getBoundingClientRect();
   RenderCoordinator.beginInteraction(e.shiftKey ? 'pan' : 'zoom');
   // Zoom with wheel (no ctrl needed), pan with shift+wheel
@@ -20103,13 +20595,6 @@ function setTool(tool) {
   document.getElementById('btn-field-note-tool')?.classList.toggle('active', tool === 'field-note');
   document.getElementById('btn-field-info-tool')?.classList.toggle('active', tool === 'info');
   canvas.style.cursor = getCursor();
-  if (FIELD_MODE) {
-    if (isFieldDrawTool(tool) && tool !== 'select' && tool !== 'info' && tool !== 'field-note') {
-      fieldSuspendGpsFollowForDrawing();
-    } else if (tool === 'select') {
-      fieldResumeGpsFollowAfterDrawing();
-    }
-  }
   updateFieldDrawFab();
   updateActiveToolPanelLabels(tool);
   document.getElementById('freedraw-panel').style.display = tool==='freedraw'?'block':'none';
@@ -20131,6 +20616,7 @@ function setTool(tool) {
   };
   if (FIELD_MODE) {
     if (tool === 'circle') {
+      applyFieldStrokeStyle(2.5, null, { silent: true });
       showHint(t('hint.circle'));
       updateFieldAnalysisActions(null);
     } else {

@@ -13,7 +13,7 @@
 <meta name="application-name" content="PlanAI Field">
 <meta name="organization" content="PiriStrategy">
 <meta name="creator" content="PiriStrategy">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' data: blob:; connect-src 'self' https: blob:; worker-src 'self' blob:; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' data: blob:; connect-src 'self' https: blob:; worker-src 'self' blob:; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-src 'self' blob: data:; child-src 'self' blob: data:; frame-ancestors 'none'; upgrade-insecure-requests">
 <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
 <meta http-equiv="Pragma" content="no-cache">
 <meta http-equiv="Expires" content="0">
@@ -969,7 +969,7 @@
         <input type="range" id="field-draw-hue" class="field-stroke-hue-range" min="0" max="360" step="1" value="4" aria-label="Çizim rengi" oninput="onFieldDrawHueInput(this.value)">
       </div>
       <span class="p-label" id="field-draw-sw-label"></span>
-      <input type="range" min="0.5" max="32" step="0.5" value="10" id="field-draw-sw" oninput="applyFieldDrawStyle()">
+      <input type="range" min="0.5" max="32" step="0.5" value="2.5" id="field-draw-sw" oninput="applyFieldDrawStyle()">
       <span class="p-label" id="field-draw-op-label"></span>
       <input type="range" min="0.05" max="1" step="0.05" value="1" id="field-draw-op" oninput="applyFieldDrawStyle()">
     </div>
@@ -1186,6 +1186,8 @@
             <option value="2000">1:2000</option>
             <option value="5000">1:5000</option>
             <option value="10000">1:10000</option>
+            <option value="25000">1:25000</option>
+            <option value="100000">1:100000</option>
           </select>
         </div>
         <div style="display:flex;align-items:center;gap:8px;">
@@ -1222,24 +1224,6 @@
     <div id="shortcuts-wrap" style="margin-top:20px;padding-top:12px;border-top:1px solid rgba(255,255,255,.07);">
       <div style="font-size:9px;font-weight:700;color:#3d5060;letter-spacing:.8px;margin-bottom:8px;text-transform:uppercase;font-family:var(--mono);">Shortcuts</div>
       <div id="shortcuts-list"></div>
-    </div>
-
-    <div id="field-photo-voice-sheet">
-      <div class="fpvs-backdrop-label" data-i18n="photo.voiceSheetLabel">Sesli saha notu</div>
-      <img id="fpvs-thumb" class="fpvs-thumb" alt="" />
-      <div class="fpvs-title" id="fpvs-title" data-i18n="ctx.photo">Fotoğraf</div>
-      <div class="fpvs-hint" data-i18n="photo.voiceSheetHint">İsteğe bağlı ses kaydı. Saha paneli üzerinde açılır.</div>
-      <div class="field-dictate-bar" style="padding:0 0 6px;">
-        <button type="button" class="field-dictate-btn" onclick="toggleFieldDictation('field-fpvs-desc','dict-status-fpvs')">🎤</button>
-        <span class="field-dictate-status" id="dict-status-fpvs" data-i18n="dictation.btn">Dikte</span>
-      </div>
-      <textarea id="field-fpvs-desc" rows="3" data-i18n-placeholder="photo.placeholder" placeholder="Saha gözlemi…"></textarea>
-      <div class="fpvs-voice-status" id="fpvs-voice-status" data-i18n="photo.noVoice">Ses kaydı yok</div>
-      <button type="button" class="fpvs-record" id="fpvs-record-btn" data-i18n="photo.voiceSheetRecord" onclick="toggleFieldVoiceRecordFromSheet()">🎤 Sesli Not Kaydet</button>
-      <div class="fpvs-actions">
-        <button type="button" class="fpvs-skip" data-i18n="photo.skip" onclick="closeFieldPhotoVoiceSheet(true)">Atla</button>
-        <button type="button" class="fpvs-done" data-i18n="photo.done" onclick="closeFieldPhotoVoiceSheet(false)">Tamam</button>
-      </div>
     </div>
   </div>
 </div>
@@ -1314,6 +1298,23 @@
   <button type="button" class="fps-btn primary" data-i18n="photo.openCamera" onclick="fieldPhotoCaptureCamera()">📷 Kamerayı Aç</button>
   <button type="button" class="fps-btn secondary" data-i18n="photo.fromGallery" onclick="fieldPhotoCaptureGallery()">🖼 Galeriden Seç</button>
   <button type="button" class="fps-btn secondary" data-i18n="photo.cancelSheet" onclick="closeFieldPhotoSheet()">İptal</button>
+</div>
+<div id="field-photo-voice-sheet">
+  <div class="fpvs-backdrop-label" data-i18n="photo.voiceSheetLabel">Sesli saha notu</div>
+  <img id="fpvs-thumb" class="fpvs-thumb" alt="" />
+  <div class="fpvs-title" id="fpvs-title" data-i18n="ctx.photo">Fotoğraf</div>
+  <div class="fpvs-hint" data-i18n="photo.voiceSheetHint">İsteğe bağlı ses kaydı. Saha paneli üzerinde açılır.</div>
+  <div class="field-dictate-bar" style="padding:0 0 6px;">
+    <button type="button" class="field-dictate-btn" onclick="toggleFieldDictation('field-fpvs-desc','dict-status-fpvs')">🎤</button>
+    <span class="field-dictate-status" id="dict-status-fpvs" data-i18n="dictation.btn">Dikte</span>
+  </div>
+  <textarea id="field-fpvs-desc" rows="3" data-i18n-placeholder="photo.placeholder" placeholder="Saha gözlemi…"></textarea>
+  <div class="fpvs-voice-status" id="fpvs-voice-status" data-i18n="photo.noVoice">Ses kaydı yok</div>
+  <button type="button" class="fpvs-record" id="fpvs-record-btn" data-i18n="photo.voiceSheetRecord" onclick="toggleFieldVoiceRecordFromSheet()">🎤 Sesli Not Kaydet</button>
+  <div class="fpvs-actions">
+    <button type="button" class="fpvs-skip" data-i18n="photo.skip" onclick="closeFieldPhotoVoiceSheet(true)">Atla</button>
+    <button type="button" class="fpvs-done" data-i18n="photo.done" onclick="closeFieldPhotoVoiceSheet(false)">Tamam</button>
+  </div>
 </div>
 <div id="field-camera-overlay" aria-hidden="true">
   <video id="field-camera-video" playsinline autoplay muted></video>
@@ -1408,7 +1409,7 @@
 <script src="js/render/HatchWorldSpace.js?v=1.1.49"></script>
 <script src="js/render/RenderCoordinator.js?v=1.1.49"></script>
 <script src="js/mpyy/planGmlCatalog.js?v=1.2.2"></script>
-<script src="js/spatial/SpatialLimitsCore.js?v=1.0.0"></script>
+<script src="js/spatial/SpatialLimitsCore.js?v=1.0.1"></script>
 <script src="js/sanitize/ContentSanitizer.js?v=1.1.49"></script>
 <script src="js/spatial/SpatialSecurity.js?v=1.0.0"></script>
 <script src="js/import/ImportSandbox.js?v=1.1.49"></script>
@@ -1423,8 +1424,9 @@
 <script src="js/mobile/FieldPermissions.js?v=1.1.51"></script>
 <script src="js/branding/PlanAIBranding.js?v=1.1.50"></script>
 <script src="js/share/FieldFileBridge.js?v=1.1.52"></script>
-<script src="js/replay/FieldReplayAssets.js?v=1.1.71"></script>
-<script src="js/replay/FieldCinematicReport.js?v=1.3.3"></script>
+<script src="js/replay/FieldReplayAssets.js?v=1.1.74"></script>
+<script src="js/replay/FieldReplaySafariRoute.js?v=1.2.9"></script>
+<script src="js/replay/FieldCinematicReport.js?v=1.3.8"></script>
 <script>
 (function () {
   var paths = [
@@ -1457,6 +1459,6 @@ window.pdfjsLib = pdfjs;
 <script src="js/security/FieldAccessGate.js?v=1.4.0"></script>
 <script src="js/security/FieldDbCrypto.js?v=1.2.2"></script>
 <script src="js/ui/LegacyClickBridge.js?v=1.2.0"></script>
-<script src="js/app.js?v=1.1.2"></script>
+<script src="js/app.js?v=1.1.39"></script>
 </body>
 </html>
