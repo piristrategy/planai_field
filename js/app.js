@@ -11145,7 +11145,19 @@ async function openFieldReportViewerBlob(blob, title, pendingShare, viewKind) {
     let html = '';
     try {
       html = pendingShare?.previewHtml || await blob.text();
-    } catch (_) {}
+      if (html && html.includes('window.__PLANAI_REPORT__')) {
+        if (typeof FieldSafeReplay !== 'undefined' && FieldSafeReplay.stripExternalFonts) {
+          html = FieldSafeReplay.stripExternalFonts(html);
+        }
+        if (typeof FieldReplaySafariRoute !== 'undefined') {
+          if (FieldReplaySafariRoute.injectRouteFix) {
+            html = FieldReplaySafariRoute.injectRouteFix(html);
+          } else if (FieldReplaySafariRoute.stripHarmfulReplayPatches) {
+            html = FieldReplaySafariRoute.stripHarmfulReplayPatches(html);
+          }
+        }
+      }
+    } catch (_) { html = ''; }
     if (embed) { embed.removeAttribute('src'); embed.style.display = 'none'; }
     if (frame) {
       frame.style.display = 'block';
