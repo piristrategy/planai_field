@@ -5,6 +5,7 @@ const vm = require('vm');
 const ctx = { console };
 ctx.self = ctx;
 vm.createContext(ctx);
+vm.runInContext(fs.readFileSync('js/spatial/TurkeyPlaceIndex.js', 'utf8'), ctx);
 vm.runInContext(fs.readFileSync('js/spatial/TurkeyCrs.js', 'utf8'), ctx);
 vm.runInContext(fs.readFileSync('js/spatial/PlanGmlCrs.js', 'utf8'), ctx);
 eval('var module={exports:{}};' + fs.readFileSync('libs/proj4.js', 'utf8'));
@@ -47,5 +48,14 @@ for (const [file, minLon, maxLon] of CASES) {
   const ok = g && g.lon >= minLon && g.lon <= maxLon;
   console.log((ok ? 'OK' : 'FAIL'), file, 'tag', tag, '->', epsg, 'lon', g?.lon?.toFixed(3));
   if (!ok) fail++;
+  if (file.includes('SANL')) {
+    const nameHint = ctx.TurkeyPlaceIndex.geoHintFromFileName(file);
+    const epsgGps = ctx.PlanGmlCrs.resolvePlanGmlEpsg(
+      [coord], tag, text, { lat: 37.18, lon: 33.22 }, votes, nameHint);
+    const gGps = ctx.TurkeyCrs.reprojectToWgs84(coord.e, coord.n, epsgGps);
+    const okGps = gGps && gGps.lon >= minLon && gGps.lon <= maxLon;
+    console.log((okGps ? 'OK' : 'FAIL'), file + ' (Karaman GPS + name hint)', '->', epsgGps, 'lon', gGps?.lon?.toFixed(3));
+    if (!okGps) fail++;
+  }
 }
 process.exit(fail);
