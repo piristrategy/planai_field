@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PlanAI Field — Turizm patates baskı önizleme</title>
+  <style>
+    :root {
+      --bg: #0f1419;
+      --panel: #1a2332;
+      --border: #2d3a4d;
+      --text: #e8edf4;
+      --muted: #8b9cb3;
+      --accent: #4fc3f7;
+      --paper: #f4f4f0;
+      --zone: #d8d8d4;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      padding: 1.25rem 1.5rem;
+      border-bottom: 1px solid var(--border);
+      background: linear-gradient(180deg, #15202b 0%, var(--bg) 100%);
+    }
+    header h1 { margin: 0 0 0.35rem; font-size: 1.25rem; font-weight: 600; }
+    header p { margin: 0; color: var(--muted); font-size: 0.92rem; max-width: 52rem; }
+    main { padding: 1.25rem 1.5rem 2rem; max-width: 1200px; margin: 0 auto; }
+    .ref-row {
+      display: grid;
+      grid-template-columns: 200px 1fr;
+      gap: 1rem;
+      align-items: center;
+      margin-bottom: 1.5rem;
+      padding: 1rem;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+    .ref-row img {
+      width: 180px;
+      height: 180px;
+      object-fit: contain;
+      background: var(--paper);
+      border-radius: 8px;
+      border: 1px solid var(--border);
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 1rem;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    .card h2 {
+      margin: 0;
+      padding: 0.75rem 1rem;
+      font-size: 0.95rem;
+      font-weight: 600;
+      border-bottom: 1px solid var(--border);
+      background: rgba(79, 195, 247, 0.06);
+    }
+    .card .meta {
+      padding: 0.5rem 1rem;
+      font-size: 0.8rem;
+      color: var(--muted);
+      border-bottom: 1px solid var(--border);
+    }
+    .card canvas {
+      display: block;
+      width: 100%;
+      height: auto;
+      background: var(--paper);
+    }
+    .legend {
+      margin-top: 1.25rem;
+      padding: 1rem;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      font-size: 0.88rem;
+      color: var(--muted);
+    }
+    .legend strong { color: var(--text); }
+    .tag {
+      display: inline-block;
+      padding: 0.15rem 0.45rem;
+      border-radius: 4px;
+      background: rgba(79, 195, 247, 0.15);
+      color: var(--accent);
+      font-size: 0.75rem;
+      font-weight: 600;
+      margin-right: 0.35rem;
+    }
+    .note-warn {
+      margin-top: 1rem;
+      padding: 0.75rem 1rem;
+      border-left: 3px solid #ffb74d;
+      background: rgba(255, 183, 77, 0.08);
+      border-radius: 0 8px 8px 0;
+      font-size: 0.88rem;
+      color: #ffcc80;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Turizm taraması — patates baskı (ring stamp) önizleme</h1>
+    <p>
+      MPYY <strong>ring_stamp</strong> formu: merkez nokta + 3 halka (<strong>8 + 12 + 18</strong> nokta).
+      Turuncu plan rengi <strong>kullanılmıyor</strong>; yalnızca gri zemin üzerinde siyah tarama.
+      Onay sonrası üretim koduna uygulanacak.
+    </p>
+  </header>
+  <main>
+    <div class="ref-row">
+      <img id="refImg" alt="Referans patates baskı" src="">
+      <div>
+        <p><span class="tag">REFERANS</span> Kullanıcının gönderdiği damga şekli</p>
+        <p style="margin:0.5rem 0 0;color:var(--muted);font-size:0.88rem">
+          Uygulama: <code>drawRingStampDots</code> — HatchWorldSpace / app.js ile aynı geometri.
+          Dolgu rengi değil, yalnızca nokta kümesi deseni.
+        </p>
+      </div>
+    </div>
+
+    <div class="grid" id="scaleGrid"></div>
+
+    <div class="legend">
+      <p><strong>MPYY kaynak parametreleri</strong></p>
+      <ul style="margin:0.5rem 0 0;padding-left:1.2rem">
+        <li><strong>1:1000 (UIP)</strong> — karolaj 18 mm, ring_stamp (Otel / konaklamalı turizm)</li>
+        <li><strong>1:5000 (NIP)</strong> — karolaj 12 mm, ring_stamp (Turizm Alanı)</li>
+        <li><strong>1:25000 (NIP)</strong> — karolaj 12 mm, ring_stamp (aynı NIP lejantı)</li>
+      </ul>
+      <p style="margin-top:0.75rem">
+        Kağıt üzerinde mm sabit; haritada gerçek aralık = mm × plan ölçeği / 1000.
+        Önizleme: 1 mm = 5 px (yakınlaştırılmış kağıt görünümü).
+      </p>
+    </div>
+
+    <div class="note-warn">
+      Şu an canlı uygulamada <strong>Turizm Bölgesi (T-Böl)</strong> <code>staggeredStipple</code> (tek nokta) kullanıyor.
+      Onaylarsanız turizm katmanlarında <code>stamp</code> (patates baskı) kullanılacak; turuncu dolgu MPYY fill yerine nötr/gri veya yarı saydam plan rengi kalabilir.
+    </div>
+  </main>
+
+  <script>
+  (function () {
+    const MM_PX = 5;
+    const HATCH = '#1a1a1a';
+    const ZONE = '#d0d0cc';
+    const PAPER = '#f4f4f0';
+
+    const SCALES = [
+      { label: '1:1000', level: 'UIP', karolajMm: 18, source: 'MPYY UIP — konaklamalı turizm / otel' },
+      { label: '1:5000', level: 'NIP', karolajMm: 12, source: 'MPYY NIP — Turizm Alanı' },
+      { label: '1:25000', level: 'NIP', karolajMm: 12, source: 'MPYY NIP — Turizm Alanı (1:25000)' },
+    ];
+
+    function drawRingStampDots(c, cx, cy, radius, simplified) {
+      const dotR = Math.max(0.95, radius * 0.058);
+      c.fillStyle = HATCH;
+      const rings = [
+        { n: 8, r: 0.32, phase: 0 },
+        { n: 12, r: 0.52, phase: Math.PI / 12 },
+        { n: 18, r: 0.72, phase: Math.PI / 18 },
+      ];
+      c.beginPath();
+      c.arc(cx, cy, dotR, 0, Math.PI * 2);
+      c.fill();
+      if (simplified) return;
+      for (let ri = 0; ri < rings.length; ri++) {
+        const ring = rings[ri];
+        const rr = radius * ring.r;
+        for (let i = 0; i < ring.n; i++) {
+          const a = (i / ring.n) * Math.PI * 2 + ring.phase;
+          c.beginPath();
+          c.arc(cx + Math.cos(a) * rr, cy + Math.sin(a) * rr, dotR, 0, Math.PI * 2);
+          c.fill();
+        }
+      }
+    }
+
+    function makeStampPattern(cellPx) {
+      const cell = Math.max(16, Math.round(cellPx));
+      const rowH = Math.round(cell * 0.866);
+      const tileH = rowH * 2;
+      const off = document.createElement('canvas');
+      off.width = cell;
+      off.height = tileH;
+      const c = off.getContext('2d');
+      c.clearRect(0, 0, cell, tileH);
+      const circleR = cell * (6 / 18);
+      drawRingStampDots(c, cell / 2, cell / 2, circleR, false);
+      drawRingStampDots(c, 0, rowH + cell / 2, circleR, false);
+      return { canvas: off, cell, tileH };
+    }
+
+    function drawPanel(scale) {
+      const paperW = 90;
+      const paperH = 90;
+      const w = Math.round(paperW * MM_PX);
+      const h = Math.round(paperH * MM_PX);
+      const cellPx = scale.karolajMm * MM_PX;
+
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+
+      ctx.fillStyle = PAPER;
+      ctx.fillRect(0, 0, w, h);
+
+      const zone = [
+        [w * 0.12, h * 0.2],
+        [w * 0.78, h * 0.15],
+        [w * 0.88, h * 0.72],
+        [w * 0.35, h * 0.85],
+        [w * 0.08, h * 0.55],
+      ];
+      ctx.beginPath();
+      ctx.moveTo(zone[0][0], zone[0][1]);
+      for (let i = 1; i < zone.length; i++) ctx.lineTo(zone[i][0], zone[i][1]);
+      ctx.closePath();
+      ctx.fillStyle = ZONE;
+      ctx.fill();
+      ctx.strokeStyle = '#333';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+
+      const tile = makeStampPattern(cellPx);
+      const pat = ctx.createPattern(tile.canvas, 'repeat');
+      ctx.save();
+      ctx.clip();
+      ctx.fillStyle = pat;
+      ctx.fillRect(0, 0, w, h);
+      ctx.restore();
+
+      ctx.strokeStyle = '#333';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(zone[0][0], zone[0][1]);
+      for (let i = 1; i < zone.length; i++) ctx.lineTo(zone[i][0], zone[i][1]);
+      ctx.closePath();
+      ctx.stroke();
+
+      ctx.fillStyle = '#222';
+      ctx.font = '600 11px Segoe UI, sans-serif';
+      ctx.fillText('T-Böl', w * 0.42, h * 0.52);
+
+      return canvas;
+    }
+
+    function drawSingleStamp() {
+      const size = 180;
+      const c = document.createElement('canvas');
+      c.width = size;
+      c.height = size;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = PAPER;
+      ctx.fillRect(0, 0, size, size);
+      drawRingStampDots(ctx, size / 2, size / 2, size * 0.38, false);
+      return c.toDataURL('image/png');
+    }
+
+    const grid = document.getElementById('scaleGrid');
+    SCALES.forEach((s) => {
+      const card = document.createElement('article');
+      card.className = 'card';
+      const h2 = document.createElement('h2');
+      h2.textContent = s.label + ' — ' + s.level;
+      const meta = document.createElement('div');
+      meta.className = 'meta';
+      meta.textContent = 'Karolaj ' + s.karolajMm + ' mm · ' + s.source;
+      const cv = drawPanel(s);
+      card.appendChild(h2);
+      card.appendChild(meta);
+      card.appendChild(cv);
+      grid.appendChild(card);
+    });
+
+    document.getElementById('refImg').src = drawSingleStamp();
+  })();
+  </script>
+</body>
+</html>
