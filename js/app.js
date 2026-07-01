@@ -387,10 +387,10 @@ const PA_I18N = {
     'report.share': 'Paylaş',
     'report.pdf': 'PDF Rapor',
     'report.interactiveShort': 'İnceleme',
-    'report.video': 'Video Rapor',
+    'report.video': 'Sinematik Video Rapor',
     'report.videoShort': 'Video',
-    'report.videoReady': 'Video rapor hazır',
-    'report.videoProgress': 'Video raporu oluşturuluyor…',
+    'report.videoReady': 'Sinematik video rapor hazır',
+    'report.videoProgress': 'Sinematik video raporu oluşturuluyor…',
     'report.videoUnsupported': 'Bu cihazda video raporu desteklenmiyor',
     'report.html': 'Mekansal Tekrar',
     'report.viewerTitle': 'Önizleme',
@@ -499,7 +499,7 @@ const PA_I18N = {
     'entry.noProjects': 'Henüz kayıtlı çalışma yok.',
     'entry.projectsHead': 'Önceki Çalışmalar',
     'project.reportPdf': 'PDF Rapor', 'project.reportInteractive': 'Sinematik Rapor Oluştur',
-    'project.reportVideo': 'Video Rapor Oluştur',
+    'project.reportVideo': 'Sinematik Video Rapor Oluştur',
     'project.reportDemo': 'Demo İnceleme Simülasyonu',
     'project.exportZip': 'ZIP Dışa Aktar', 'project.importZip': 'İçe Aktar', 'project.recent': 'Son çalışmalar',
     'project.none': 'Henüz saha çalışması yok',
@@ -966,7 +966,7 @@ const PA_I18N = {
     'entry.noProjects': 'No saved projects yet.',
     'entry.projectsHead': 'Previous Projects',
     'project.reportPdf': 'PDF Report', 'project.reportInteractive': 'Create Cinematic Report',
-    'project.reportVideo': 'Create Video Report',
+    'project.reportVideo': 'Create Cinematic Video Report',
     'project.reportDemo': 'Demo Inspection Simulation',
     'project.exportZip': 'Export ZIP', 'project.importZip': 'Import', 'project.recent': 'Recent projects',
     'project.none': 'No field projects yet',
@@ -1161,10 +1161,10 @@ const PA_I18N = {
     'report.share': 'Share',
     'report.pdf': 'PDF Report',
     'report.interactiveShort': 'Inspection',
-    'report.video': 'Video Report',
+    'report.video': 'Cinematic Video Report',
     'report.videoShort': 'Video',
-    'report.videoReady': 'Video report ready',
-    'report.videoProgress': 'Building video report…',
+    'report.videoReady': 'Cinematic video report ready',
+    'report.videoProgress': 'Building cinematic video report…',
     'report.videoUnsupported': 'Video report is not supported on this device',
     'report.html': 'Spatial Playback',
     'report.viewerTitle': 'Preview',
@@ -1273,7 +1273,7 @@ const PA_I18N = {
     'entry.noProjects': 'No saved projects yet.',
     'entry.projectsHead': 'Previous Projects',
     'project.reportPdf': 'PDF Report', 'project.reportInteractive': 'Create Cinematic Report',
-    'project.reportVideo': 'Create Video Report',
+    'project.reportVideo': 'Create Cinematic Video Report',
     'project.reportDemo': 'Demo Inspection Simulation',
     'project.exportZip': 'Export ZIP', 'project.importZip': 'Import ZIP', 'project.recent': 'Recent projects',
     'project.none': 'No field projects yet',
@@ -9508,7 +9508,7 @@ async function saveCurrentProject(silent) {
   _projectSaving = true;
   setAutosaveIndicator('saving');
   try {
-    await syncProjectInspectionMetadata();
+    await syncProjectInspectionMetadata({ preserveGeo: true });
     await persistAllPlanRasterBlobs();
     const db = await openProjectDb();
     const snap = serializeProjectSnapshot();
@@ -12288,7 +12288,64 @@ function tileXYToLatLonEdge(x, y, z) {
   return { lat: latRad * 180 / Math.PI, lon };
 }
 
-function computeReportGeoBounds(photos, notes, project, mapCenter) {
+function collectInspectionGeoSamples(project, snap, photos, notes) {
+  const samples = [];
+  const push = (lat, lon) => {
+    const la = lat != null ? Number(lat) : null;
+    const lo = lon != null ? Number(lon) : null;
+    if (la != null && lo != null && isFinite(la) && isFinite(lo)) samples.push({ lat: la, lon: lo });
+  };
+  const objs = snap?.objects || project?.objects || (typeof S !== 'undefined' ? S.objects : []) || [];
+  objs.forEach(o => {
+    if (o.type === 'field_gps_track' && o.vertices?.length) {
+      o.vertices.forEach(v => push(v.lat, v.lon ?? v.lng));
+    } else {
+      push(o.lat, o.lon);
+    }
+  });
+  if (typeof _gpsTrack !== 'undefined' && _gpsTrack.points?.length) {
+    _gpsTrack.points.forEach(p => push(p.lat, p.lon ?? p.lng));
+  }
+  (photos || []).forEach(p => push(p.lat, p.lon));
+  (notes || []).forEach(n => push(n.lat, n.lon));
+  return samples;
+}
+
+function resolveReportInspectionAnchor(project, snap, photos, notes) {
+  const md = (typeof FIELD_PROJECT !== 'undefined' && FIELD_PROJECT.metadata)
+    || project?.metadata || snap?.metadata || {};
+  const samples = collectInspectionGeoSamples(project, snap, photos, notes);
+  if (samples.length) {
+    let minLat = 90, maxLat = -90, minLon = 180, maxLon = -180;
+    samples.forEach(s => {
+      minLat = Math.min(minLat, s.lat); maxLat = Math.max(maxLat, s.lat);
+      minLon = Math.min(minLon, s.lon); maxLon = Math.max(maxLon, s.lon);
+    });
+    return {
+      lat: (minLat + maxLat) / 2,
+      lon: (minLon + maxLon) / 2,
+      bounds: { minLat, maxLat, minLon, maxLon },
+      source: 'activity',
+    };
+  }
+  if (md.centerLat != null && md.centerLon != null) {
+    return { lat: md.centerLat, lon: md.centerLon, source: 'metadata' };
+  }
+  if (typeof S !== 'undefined' && S.mapCenter?.lat != null && S.mapCenter?.lon != null) {
+    return { lat: S.mapCenter.lat, lon: S.mapCenter.lon, source: 'mapView' };
+  }
+  return { lat: 39.08, lon: 26.88, source: 'default' };
+}
+
+function padReportGeoBounds(bounds, padRatio) {
+  padRatio = padRatio ?? 0.15;
+  const minLat = bounds.minLat, maxLat = bounds.maxLat, minLon = bounds.minLon, maxLon = bounds.maxLon;
+  const dLat = (maxLat - minLat) * padRatio || 0.005;
+  const dLon = (maxLon - minLon) * padRatio || 0.005;
+  return { minLat: minLat - dLat, maxLat: maxLat + dLat, minLon: minLon - dLon, maxLon: maxLon + dLon };
+}
+
+function computeReportGeoBounds(photos, notes, project, fallbackCenter) {
   let minLat = 90, maxLat = -90, minLon = 180, maxLon = -180;
   const bump = (lat, lon) => {
     if (lat == null || lon == null) return;
@@ -12298,18 +12355,22 @@ function computeReportGeoBounds(photos, notes, project, mapCenter) {
   (photos || []).forEach(p => bump(p.lat, p.lon));
   (notes || []).forEach(n => bump(n.lat, n.lon));
   (project?.objects || []).forEach(o => {
-    if (o.type === 'field_gps_track' && o.vertices?.length) o.vertices.forEach(v => bump(v.lat, v.lon));
+    if (o.type === 'field_gps_track' && o.vertices?.length) o.vertices.forEach(v => bump(v.lat, v.lon ?? v.lng));
     else bump(o.lat, o.lon);
   });
+  if (typeof _gpsTrack !== 'undefined' && _gpsTrack.points?.length) {
+    _gpsTrack.points.forEach(p => bump(p.lat, p.lon ?? p.lng));
+  }
   if (minLat > maxLat) {
-    const c = mapCenter || S.mapCenter || { lat: 39.08, lon: 26.88 };
+    const anchor = resolveReportInspectionAnchor(project, project, photos, notes);
+    if (anchor.bounds) return padReportGeoBounds(anchor.bounds);
+    const c = fallbackCenter && fallbackCenter.lat != null
+      ? fallbackCenter
+      : { lat: anchor.lat, lon: anchor.lon };
     minLat = c.lat - 0.008; maxLat = c.lat + 0.008;
     minLon = c.lon - 0.008; maxLon = c.lon + 0.008;
   }
-  const pad = 0.15;
-  const dLat = (maxLat - minLat) * pad || 0.005;
-  const dLon = (maxLon - minLon) * pad || 0.005;
-  return { minLat: minLat - dLat, maxLat: maxLat + dLat, minLon: minLon - dLon, maxLon: maxLon + dLon };
+  return padReportGeoBounds({ minLat, maxLat, minLon, maxLon });
 }
 
 async function loadSatelliteTileImageForReport(z, tx, ty) {
@@ -12373,7 +12434,7 @@ async function buildSatelliteBasemapDataUrl(bounds, w, h) {
   }
 }
 
-function collectReportMapFeatures() {
+function collectReportMapFeatures(project, snap, photos, notes) {
   const feats = [];
   const trackVerts = [];
   const pushTrack = (verts) => {
@@ -12385,7 +12446,8 @@ function collectReportMapFeatures() {
       }
     });
   };
-  S.objects.forEach(o => {
+  const objs = snap?.objects || project?.objects || S.objects;
+  objs.forEach(o => {
     if (o.type === 'field_photo' || o.type === 'field_note' || o.type === 'field_video') {
       if (o.lat != null && o.lon != null) {
         const col = o.type === 'field_photo' ? '#e67e22' : o.type === 'field_video' ? '#8e44ad' : '#1a73e8';
@@ -12397,14 +12459,23 @@ function collectReportMapFeatures() {
       feats.push({ lat: o.lat, lon: o.lon, col: '#546e7a' });
     }
   });
+  (photos || []).forEach(p => {
+    if (p.lat != null && p.lon != null) feats.push({ lat: p.lat, lon: p.lon, col: '#e67e22' });
+  });
+  (notes || []).forEach(n => {
+    if (n.lat != null && n.lon != null) feats.push({ lat: n.lat, lon: n.lon, col: '#1a73e8' });
+  });
   if (trackVerts.length < 2 && typeof _gpsTrack !== 'undefined' && _gpsTrack.points?.length >= 2) {
     pushTrack(_gpsTrack.points);
   }
   if (!feats.length && trackVerts.length >= 2) {
     trackVerts.forEach(v => feats.push({ lat: v.lat, lon: v.lon, col: '#1565c0', track: true }));
   }
-  if (!feats.length && S.mapCenter?.lat != null) {
-    feats.push({ lat: S.mapCenter.lat, lon: S.mapCenter.lon, col: '#1a73e8' });
+  if (!feats.length && trackVerts.length < 2) {
+    const anchor = resolveReportInspectionAnchor(project || { objects: objs }, snap, photos, notes);
+    if (anchor.lat != null && anchor.lon != null) {
+      feats.push({ lat: anchor.lat, lon: anchor.lon, col: '#1a73e8' });
+    }
   }
   return { feats, trackVerts };
 }
@@ -12451,11 +12522,14 @@ function loadDataUrlImage(dataUrl) {
   });
 }
 
-async function buildReportMapRasterDataUrl(bounds, lang) {
+async function buildReportMapRasterDataUrl(bounds, lang, mapScope) {
   if (!bounds || bounds.minLat >= bounds.maxLat) return '';
   const w = 1000;
   const h = 700;
-  const { feats, trackVerts } = collectReportMapFeatures();
+  const scope = mapScope || _activeReportMapScope || {};
+  const { feats, trackVerts } = collectReportMapFeatures(
+    scope.project, scope.snap, scope.photos, scope.notes,
+  );
   if (!feats.length && trackVerts.length < 2) return '';
   const canvas = document.createElement('canvas');
   canvas.width = w;
@@ -12568,38 +12642,56 @@ function copyReportMapCanvasToClone(sourceRoot, clonedRoot) {
   dst.getContext('2d').drawImage(src, 0, 0);
 }
 
-async function resolveReportMapDataUrl(mapPng, geoBounds) {
+let _activeReportMapScope = null;
+
+function setActiveReportMapScope(scope) {
+  _activeReportMapScope = scope || null;
+}
+
+async function resolveReportMapDataUrl(mapPng, geoBounds, snap, photos, notes) {
   const lang = typeof PA_LANG !== 'undefined' ? PA_LANG : 'tr';
-  const bounds = geoBounds || computeReportGeoBounds([], [], { objects: S.objects }, S.mapCenter);
-  const raster = await buildReportMapRasterDataUrl(bounds, lang);
-  if (raster) return raster;
-  if (mapPng) {
-    const url = await blobToDataUrl(mapPng);
-    if (url && /^data:image\//i.test(url)) return url;
-  }
-  const svgUrl = buildReportMapFallbackDataUrl();
-  if (!svgUrl) return '';
-  const img = await loadDataUrlImage(svgUrl);
-  if (!img) return svgUrl;
-  const c = document.createElement('canvas');
-  c.width = 960;
-  c.height = 540;
-  c.getContext('2d').drawImage(img, 0, 0);
+  const scope = { snap, project: snap, photos, notes };
+  setActiveReportMapScope(scope);
   try {
-    return c.toDataURL('image/jpeg', 0.9);
-  } catch (_) {
-    return svgUrl;
+    const anchor = resolveReportInspectionAnchor(snap, snap, photos, notes);
+    const bounds = geoBounds || computeReportGeoBounds(photos, notes, snap, anchor);
+    const raster = await buildReportMapRasterDataUrl(bounds, lang, scope);
+    if (raster) return raster;
+    if (mapPng) {
+      const url = await blobToDataUrl(mapPng);
+      if (url && /^data:image\//i.test(url)) return url;
+    }
+    const svgUrl = buildReportMapFallbackDataUrl(scope);
+    if (!svgUrl) return '';
+    const img = await loadDataUrlImage(svgUrl);
+    if (!img) return svgUrl;
+    const c = document.createElement('canvas');
+    c.width = 960;
+    c.height = 540;
+    c.getContext('2d').drawImage(img, 0, 0);
+    try {
+      return c.toDataURL('image/jpeg', 0.9);
+    } catch (_) {
+      return svgUrl;
+    }
+  } finally {
+    setActiveReportMapScope(null);
   }
 }
 
-function buildReportMapFallbackDataUrl() {
-  const { feats, trackVerts } = collectReportMapFeatures();
-  if (!feats.length) return '';
+function buildReportMapFallbackDataUrl(mapScope) {
+  const scope = mapScope || _activeReportMapScope || {};
+  const { feats, trackVerts } = collectReportMapFeatures(
+    scope.project, scope.snap, scope.photos, scope.notes,
+  );
+  if (!feats.length && !trackVerts.length) return '';
   let minLat = 90, maxLat = -90, minLon = 180, maxLon = -180;
-  feats.forEach(f => {
-    minLat = Math.min(minLat, f.lat); maxLat = Math.max(maxLat, f.lat);
-    minLon = Math.min(minLon, f.lon); maxLon = Math.max(maxLon, f.lon);
-  });
+  const bump = (lat, lon) => {
+    minLat = Math.min(minLat, lat); maxLat = Math.max(maxLat, lat);
+    minLon = Math.min(minLon, lon); maxLon = Math.max(maxLon, lon);
+  };
+  feats.forEach(f => bump(f.lat, f.lon));
+  trackVerts.forEach(v => bump(v.lat, v.lon));
   const pad = 0.12;
   const dLat = (maxLat - minLat) * pad || 0.004, dLon = (maxLon - minLon) * pad || 0.004;
   minLat -= dLat; maxLat += dLat; minLon -= dLon; maxLon += dLon;
@@ -13204,8 +13296,8 @@ function collectFieldInspectionContext() {
   const en = PA_LANG === 'en';
   const md = FIELD_PROJECT.metadata || {};
   const fix = _fieldGpsFix;
-  const lat = fix?.lat ?? md.centerLat ?? S.mapCenter?.lat;
-  const lon = fix?.lon ?? md.centerLon ?? S.mapCenter?.lon;
+  const lat = md.centerLat != null ? md.centerLat : (fix?.lat ?? S.mapCenter?.lat);
+  const lon = md.centerLon != null ? md.centerLon : (fix?.lon ?? S.mapCenter?.lon);
   const startIso = md.startTime || md.inspectionAt;
   const endIso = md.endTime || startIso;
   const clockRef = endIso || startIso;
@@ -13337,20 +13429,12 @@ async function generateProjectReport(onProgress) {
   }
   const prog = (p, s) => { if (onProgress) onProgress(p, s); };
   prog(5, t('report.doc.progress.collect'));
-  await syncProjectInspectionMetadata();
+  await syncProjectInspectionMetadata({ preserveGeo: true });
   await saveCurrentProject(true);
   const snap = serializeProjectSnapshot();
   const generatedAt = new Date().toISOString();
   const measurements = computeMeasurementsFromObjects(S.objects);
   snap.measurements = measurements;
-
-  prog(25, t('report.doc.progress.map'));
-  const mapPng = await captureRouteMapSnapshot(2);
-  const geoBoundsEarly = computeReportGeoBounds([], [], snap, S.mapCenter);
-  let mapDataUrl = await resolveReportMapDataUrl(mapPng, geoBoundsEarly);
-  if (!mapDataUrl) {
-    console.info('[Report] map raster unavailable');
-  }
 
   prog(45, t('report.doc.progress.photos'));
   const photos = await collectReportPhotos();
@@ -13361,8 +13445,17 @@ async function generateProjectReport(onProgress) {
   prog(60, t('report.doc.progress.notes'));
   const notes = await collectReportNotes();
 
+  const inspectionAnchor = await ensureReportInspectionGeoReady(snap, photos, notes);
+
+  prog(25, t('report.doc.progress.map'));
+  if (typeof syncGpsTrackObject === 'function') syncGpsTrackObject();
+  const geoBounds = computeReportGeoBounds(photos, notes, snap, inspectionAnchor);
+  let mapDataUrl = await resolveReportMapDataUrl(null, geoBounds, snap, photos, notes);
+  if (!mapDataUrl) {
+    console.info('[Report] map raster unavailable');
+  }
+
   prog(68, PA_LANG === 'tr' ? 'Uydu altlığı hazırlanıyor…' : 'Satellite basemap…');
-  const geoBounds = geoBoundsEarly || computeReportGeoBounds(photos, notes, snap, S.mapCenter);
   let interactiveBasemapUrl = '';
   try {
     interactiveBasemapUrl = await buildSatelliteBasemapDataUrl(geoBounds);
@@ -13390,7 +13483,10 @@ async function generateProjectReport(onProgress) {
     appVersion: PLANAI_FIELD_APP_VERSION,
     lang: PA_LANG,
     crs: 'WGS84 (EPSG:4326)',
-    mapCenter: { ...S.mapCenter },
+    mapCenter: {
+      lat: inspectionAnchor.lat,
+      lon: inspectionAnchor.lon,
+    },
     gpsAccuracy: _fieldGpsFix?.accuracy ?? null,
     userName: getReportUserName(),
     objectCounts,
@@ -13423,7 +13519,7 @@ async function generateProjectReport(onProgress) {
 
   prog(100, t('report.doc.progress.done'));
   return {
-    html, pdfBlob, mapPng, mapDataUrl, interactiveBasemapUrl, geoBounds, brandLogoUrl,
+    html, pdfBlob, mapPng: null, mapDataUrl, interactiveBasemapUrl, geoBounds, brandLogoUrl,
     snap, project: snap, meta: reportMeta, photos, videos, notes, measurements,
   };
 }
@@ -14442,6 +14538,19 @@ async function createVideoFieldReport() {
     const data = typeof ReportDataBuilder !== 'undefined'
       ? await ReportDataBuilder.buildFromCurrentProject((p, s) => setReportProgress(Math.min(40, p), s))
       : await generateProjectReport((p, s) => setReportProgress(Math.min(40, p), s));
+    if (!data.brandLogoUrl) data.brandLogoUrl = await loadBrandLogoDataUrl();
+    if (!data.brandLogoUrl) data.brandLogoUrl = embeddedBrandLogoDataUrl();
+    if (Array.isArray(data.allPhotos || data.photos)) {
+      const src = data.allPhotos || data.photos;
+      const enriched = await enrichPhotosWithAudio(src);
+      data.allPhotos = enriched;
+      data.photos = enriched.filter(p => !p.isPanorama);
+      data.voiceNotes = enriched.filter(p => p.hasVoice);
+      const voiceMissing = enriched.find(p => p.hasVoice && !p.audioDataUrl);
+      if (voiceMissing && data.meta?.simulation) {
+        voiceMissing.audioDataUrl = await synthesizeDemoVoiceDataUrl(voiceMissing.voiceDuration || 12);
+      }
+    }
     setReportProgress(45, t('report.videoProgress'));
     const { blob, ext } = await VideoReportGenerator.generateFromProjectData(
       data,
@@ -18849,6 +18958,51 @@ async function resolveInspectionLocationLabel(lat, lon) {
   return formatCoord(lat, lon);
 }
 
+async function resolveInspectionCoordsFromLabel(label) {
+  if (!label || /GPS bekleniyor|Waiting for GPS/i.test(label)) return null;
+  try {
+    const lang = PA_LANG === 'en' ? 'en' : 'tr';
+    const url = 'https://nominatim.openstreetmap.org/search?q='
+      + encodeURIComponent(label) + '&format=json&limit=1&countrycodes=tr&accept-language=' + lang;
+    const res = await fetch(url, { headers: { Accept: 'application/json' } });
+    if (!res.ok) return null;
+    const rows = await res.json();
+    const row = rows?.[0];
+    if (!row?.lat || !row?.lon) return null;
+    return { lat: parseFloat(row.lat), lon: parseFloat(row.lon) };
+  } catch (e) {
+    console.warn('[ProjectMeta] forward geocode', e);
+    return null;
+  }
+}
+
+async function ensureReportInspectionGeoReady(snap, photos, notes) {
+  if (!FIELD_PROJECT.id) {
+    return resolveReportInspectionAnchor(null, snap, photos, notes);
+  }
+  const md = FIELD_PROJECT.metadata || (FIELD_PROJECT.metadata = {});
+  let anchor = resolveReportInspectionAnchor(null, snap, photos, notes);
+  if (anchor.source !== 'activity' && md.location
+      && !/GPS bekleniyor|Waiting for GPS/i.test(md.location)) {
+    const fwd = await resolveInspectionCoordsFromLabel(md.location);
+    if (fwd) anchor = { lat: fwd.lat, lon: fwd.lon, source: 'metadataLabel' };
+  }
+  if (anchor.lat == null || anchor.lon == null) return anchor;
+  const missingCoords = md.centerLat == null || md.centerLon == null;
+  if (anchor.source === 'activity' || anchor.source === 'metadataLabel' || missingCoords) {
+    md.centerLat = anchor.lat;
+    md.centerLon = anchor.lon;
+    const needsLabel = !md.location || /GPS bekleniyor|Waiting for GPS/i.test(md.location);
+    if (needsLabel) {
+      const loc = await resolveInspectionLocationLabel(anchor.lat, anchor.lon);
+      if (loc) md.location = loc;
+    }
+  }
+  return anchor;
+}
+window.ensureReportInspectionGeoReady = ensureReportInspectionGeoReady;
+window.resolveReportInspectionAnchor = resolveReportInspectionAnchor;
+
 async function syncProjectInspectionMetadata(opts = {}) {
   if (!FIELD_PROJECT.id) return;
   if (_inspectionMetaGpsPending && gpsFixUsableForInspectionMeta(_fieldGpsFix)) {
@@ -18891,12 +19045,21 @@ async function syncProjectInspectionMetadata(opts = {}) {
     }
   }
   if ((lat == null || lon == null) && !opts.gpsOnly) {
-    lat = fix?.lat ?? S.mapCenter?.lat;
-    lon = fix?.lon ?? S.mapCenter?.lon;
+    if (!opts.forceLocation && md.centerLat != null && md.centerLon != null) {
+      lat = md.centerLat;
+      lon = md.centerLon;
+    } else {
+      lat = fix?.lat ?? S.mapCenter?.lat;
+      lon = fix?.lon ?? S.mapCenter?.lon;
+    }
   }
   if (lat != null && lon != null) {
-    md.centerLat = lat;
-    md.centerLon = lon;
+    const keepSavedCenter = (opts.preserveGeo || (!opts.forceLocation && !opts.gpsOnly))
+      && md.centerLat != null && md.centerLon != null;
+    if (!keepSavedCenter) {
+      md.centerLat = lat;
+      md.centerLon = lon;
+    }
     if (!md.location || /GPS bekleniyor|Waiting for GPS/i.test(md.location) || opts.forceLocation) {
       const loc = await resolveInspectionLocationLabel(lat, lon);
       if (loc) md.location = loc;
