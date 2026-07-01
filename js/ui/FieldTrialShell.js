@@ -27,7 +27,7 @@
   function $(id) { return document.getElementById(id); }
 
   function isHubOpen() {
-    const o = $('field-journey-hub-overlay');
+    const o = $('field-start-hub-overlay');
     return o && o.style.display === 'flex';
   }
 
@@ -48,8 +48,8 @@
     return v ? parseInt(v, 10) : 0;
   }
 
-  function startRecSession() {
-    if (!getRecStartedAt()) sessionStorage.setItem(REC_SS_KEY, String(Date.now()));
+  function startRecSession(forceNew) {
+    if (forceNew || !getRecStartedAt()) sessionStorage.setItem(REC_SS_KEY, String(Date.now()));
     const badge = document.querySelector('#trial-inspection-chrome .trial-badge.rec');
     if (badge) badge.classList.remove('paused');
     tickRec();
@@ -63,6 +63,47 @@
     if (el) el.textContent = '00:00:00';
     const badge = document.querySelector('#trial-inspection-chrome .trial-badge.rec');
     if (badge) badge.classList.add('paused');
+  }
+
+  function clearTrialShellSessionCaches() {
+    lastGeoAt = 0;
+    lastGeoCoords = '';
+    lastElevKey = '';
+    lastElevAt = 0;
+    lastElevValue = null;
+    elevPending = false;
+    lastWxKey = '';
+    lastWxAt = 0;
+    lastWxLabel = '';
+    wxPending = false;
+    geoPending = null;
+  }
+
+  function resetTrialLocationUi() {
+    const en = document.documentElement.lang === 'en';
+    const l1 = $('trial-loc-line1');
+    const l2 = $('trial-loc-line2');
+    if (l1) l1.textContent = '—';
+    if (l2) l2.textContent = en ? 'Waiting for GPS…' : 'GPS bekleniyor…';
+    applyAltitudeText('—');
+    applyWeatherText(null, en ? 'Weather' : 'Hava');
+  }
+
+  /** Yeni saha çalışması: REC süresi ve üst bar önbelleklerini sıfırla */
+  function resetRecSession() {
+    clearTrialShellSessionCaches();
+    resetTrialLocationUi();
+    sessionStorage.removeItem(REC_SS_KEY);
+    const el = $('trial-rec-time');
+    if (el) el.textContent = '00:00:00';
+    const badge = document.querySelector('#trial-inspection-chrome .trial-badge.rec');
+    if (badge) badge.classList.remove('paused');
+    if (isInspectionMapActive()) {
+      startRecSession(true);
+    } else {
+      if (recTimer) { clearInterval(recTimer); recTimer = null; }
+      if (badge) badge.classList.add('paused');
+    }
   }
 
   function tickRec() {
@@ -411,14 +452,28 @@
     const btn = $('btn-map-locate');
     if (!coach || !btn) return;
 
-    function dismissCoach() {
+    function hideCoachUi() {
       coach.classList.remove('show');
       coach.hidden = true;
       btn.classList.remove('trial-locate-hint');
     }
 
-    function showCoach() {
+    function applyCoachCopy() {
+      const browsing = typeof window.isFieldGpsSessionBrowsing === 'function' && window.isFieldGpsSessionBrowsing();
+      const key = browsing ? 'trial.locateCoachPanned' : 'trial.locateCoach';
+      if (typeof window.t === 'function') {
+        const html = window.t(key);
+        if (html) coach.innerHTML = html;
+      }
+    }
+
+    function showCoachUi() {
       if (!isInspectionMapActive()) return;
+      if (typeof window.shouldShowFieldLocateCoach === 'function' && !window.shouldShowFieldLocateCoach()) {
+        hideCoachUi();
+        return;
+      }
+      applyCoachCopy();
       coach.hidden = false;
       coach.classList.add('show');
       btn.classList.add('trial-locate-hint');
@@ -428,99 +483,147 @@
       });
     }
 
-    function hideCoach() {
-      coach.classList.remove('show');
-      coach.hidden = true;
-      btn.classList.remove('trial-locate-hint');
+    function syncLocateCoach() {
+      if (!isInspectionMapActive()) {
+        hideCoachUi();
+        return;
+      }
+      if (typeof window.shouldShowFieldLocateCoach === 'function' && !window.shouldShowFieldLocateCoach()) {
+        hideCoachUi();
+      } else {
+        showCoachUi();
+      }
     }
 
-    btn.addEventListener('click', dismissCoach);
-    coach.addEventListener('click', dismissCoach);
+    window.syncFieldLocateCoachUi = syncLocateCoach;
 
-    const overlay = $('field-journey-hub-overlay');
+    btn.addEventListener('click', () => setTimeout(syncLocateCoach, 80));
+    coach.addEventListener('click', syncLocateCoach);
+
+    const overlay = $('field-start-hub-overlay');
     if (overlay) {
       new MutationObserver(() => {
-        if (isHubOpen()) hideCoach();
-        else setTimeout(showCoach, 450);
+        if (isHubOpen()) hideCoachUi();
+        else setTimeout(syncLocateCoach, 450);
       }).observe(overlay, { attributes: true, attributeFilter: ['style', 'aria-hidden'] });
     }
 
-    window.addEventListener('resize', () => requestAnimationFrame(positionLocateCoach));
-    window.addEventListener('orientationchange', () => setTimeout(positionLocateCoach, 160));
-    document.addEventListener('visibilitychange', () => {
-      if (!document.hidden && isInspectionMapActive()) setTimeout(showCoach, 400);
+    window.addEventListener('resize', () => {
+      if (coach.classList.contains('show')) requestAnimationFrame(positionLocateCoach);
     });
-    setTimeout(showCoach, 900);
+    window.addEventListener('orientationchange', () => {
+      if (coach.classList.contains('show')) setTimeout(positionLocateCoach, 160);
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) setTimeout(syncLocateCoach, 400);
+    });
+    setTimeout(syncLocateCoach, 900);
   }
 
   function positionTrialRightColumn() {
     if (!document.body.classList.contains('field-trial-ui') || isHubOpen()) return;
     const mapFloat = $('map-float-controls');
-    const wrap = $('trial-finish-wrap');
     const tools = $('trial-top-tools');
     const canvas = $('canvas-wrap');
     const rightPanel = $('right-panel');
+    const dock = $('field-dock');
+    const rightToggle = $('right-toggle');
     if (!canvas) return;
 
     const cr = canvas.getBoundingClientRect();
     const cs = getComputedStyle(document.body);
-    const topBase = parseFloat(cs.getPropertyValue('--field-topbar-h')) || 58;
     const edge = parseFloat(cs.getPropertyValue('--trial-edge')) || 10;
+    const bEdge = parseFloat(cs.getPropertyValue('--trial-edge-b')) || edge;
     const gap = parseFloat(cs.getPropertyValue('--trial-gap')) || 8;
     const colGap = parseFloat(cs.getPropertyValue('--trial-finish-locate-gap')) || 12;
-    const rightInset = parseFloat(cs.getPropertyValue('--trial-map-col-inset')) || 56;
+    const toggleGap = parseFloat(cs.getPropertyValue('--trial-right-toggle-gap')) || colGap;
 
     const floatW = mapFloat ? mapFloat.offsetWidth : 44;
-    const wrapW = wrap ? wrap.offsetWidth : 72;
     const toolsW = tools ? tools.offsetWidth : 44;
-    const colW = Math.max(floatW, wrapW, toolsW, 44);
+    const colW = Math.max(floatW, toolsW, 44);
 
-    let rightBound = cr.width - edge;
+    let toggleTop = Math.round(cr.height * 0.5 - 22);
+    let toggleBottom = toggleTop + 44;
+    let centerX = Math.round(cr.width - edge - colW / 2);
+
+    if (rightToggle) {
+      const tr = rightToggle.getBoundingClientRect();
+      toggleTop = Math.round(tr.top - cr.top);
+      toggleBottom = Math.round(tr.bottom - cr.top);
+      centerX = Math.round(tr.left + tr.width / 2 - cr.left);
+    }
+
     if (rightPanel && rightPanel.style.display !== 'none') {
       const pr = rightPanel.getBoundingClientRect();
-      rightBound = Math.min(rightBound, pr.left - cr.left - 8);
+      const panelLeft = Math.round(pr.left - cr.left - gap);
+      centerX = Math.min(centerX, Math.round(panelLeft - colW / 2));
     }
 
-    let centerX = rightBound - rightInset - colW / 2;
     const minCx = colW / 2 + edge;
-    const maxCx = rightBound - colW / 2;
+    const maxCx = cr.width - edge - colW / 2;
     centerX = Math.round(Math.min(maxCx, Math.max(minCx, centerX)));
 
-    const topFloat = Math.round(topBase + edge + gap);
+    const dockH = dock ? dock.offsetHeight : 96;
+    const mapAreaTop = edge;
+    const mapAreaBottom = cr.height - dockH - bEdge - gap;
+
+    let topFloat = mapAreaTop;
+    if (mapFloat) {
+      const floatH = mapFloat.offsetHeight || 132;
+      topFloat = Math.round(toggleTop - toggleGap - floatH);
+      topFloat = Math.max(mapAreaTop, topFloat);
+    }
+
+    let topTools = Math.round(toggleBottom + toggleGap);
+
+    function placeSplit(floatTop, toolsTop) {
+      if (mapFloat) {
+        mapFloat.style.setProperty('position', 'absolute', 'important');
+        mapFloat.style.setProperty('left', centerX + 'px', 'important');
+        mapFloat.style.setProperty('right', 'auto', 'important');
+        mapFloat.style.setProperty('top', floatTop + 'px', 'important');
+        mapFloat.style.setProperty('transform', 'translateX(-50%)', 'important');
+      }
+
+      if (tools) {
+        tools.style.setProperty('position', 'absolute', 'important');
+        tools.style.setProperty('left', centerX + 'px', 'important');
+        tools.style.setProperty('top', toolsTop + 'px', 'important');
+        tools.style.setProperty('right', 'auto', 'important');
+        tools.style.setProperty('bottom', 'auto', 'important');
+        tools.style.setProperty('transform', 'translateX(-50%)', 'important');
+      }
+
+      let stackBottom = toolsTop;
+      if (tools) {
+        stackBottom = Math.round(tools.getBoundingClientRect().bottom - cr.top);
+      } else if (mapFloat) {
+        stackBottom = Math.round(mapFloat.getBoundingClientRect().bottom - cr.top);
+      }
+      return stackBottom;
+    }
+
+    let stackBottom = placeSplit(topFloat, topTools);
 
     if (mapFloat) {
-      mapFloat.style.setProperty('position', 'absolute', 'important');
-      mapFloat.style.setProperty('left', centerX + 'px', 'important');
-      mapFloat.style.setProperty('right', 'auto', 'important');
-      mapFloat.style.setProperty('top', topFloat + 'px', 'important');
-      mapFloat.style.setProperty('transform', 'translateX(-50%)', 'important');
+      const floatBottom = Math.round(mapFloat.getBoundingClientRect().bottom - cr.top);
+      if (floatBottom > toggleTop - toggleGap) {
+        topFloat = Math.max(mapAreaTop, Math.round(toggleTop - toggleGap - (mapFloat.offsetHeight || 132)));
+        stackBottom = placeSplit(topFloat, topTools);
+      }
     }
 
-    let anchorBottom = topFloat;
-    if (mapFloat) {
-      anchorBottom = Math.round(mapFloat.getBoundingClientRect().bottom - cr.top);
+    if (tools && stackBottom > mapAreaBottom) {
+      topTools = Math.max(toggleBottom + toggleGap, mapAreaBottom - tools.offsetHeight);
+      stackBottom = placeSplit(topFloat, topTools);
     }
 
-    if (wrap) {
-      const topFinish = Math.round(anchorBottom + colGap);
-      wrap.style.setProperty('position', 'absolute', 'important');
-      wrap.style.setProperty('left', centerX + 'px', 'important');
-      wrap.style.setProperty('top', topFinish + 'px', 'important');
-      wrap.style.setProperty('right', 'auto', 'important');
-      wrap.style.setProperty('bottom', 'auto', 'important');
-      wrap.style.setProperty('transform', 'translateX(-50%)', 'important');
-      anchorBottom = Math.round(wrap.getBoundingClientRect().bottom - cr.top);
+    if (mapFloat && topFloat < mapAreaTop) {
+      topFloat = mapAreaTop;
+      placeSplit(topFloat, topTools);
     }
 
-    if (tools) {
-      const topTools = Math.round(anchorBottom + colGap);
-      tools.style.setProperty('position', 'absolute', 'important');
-      tools.style.setProperty('left', centerX + 'px', 'important');
-      tools.style.setProperty('top', topTools + 'px', 'important');
-      tools.style.setProperty('right', 'auto', 'important');
-      tools.style.setProperty('bottom', 'auto', 'important');
-      tools.style.setProperty('transform', 'translateX(-50%)', 'important');
-    }
+    document.body.classList.add('field-trial-ready');
 
     const coach = $('trial-locate-coach');
     if (coach && coach.classList.contains('show')) {
@@ -530,20 +633,22 @@
 
   function bindRightColumnAnchor() {
     const mapFloat = $('map-float-controls');
-    const wrap = $('trial-finish-wrap');
     const tools = $('trial-top-tools');
     const canvas = $('canvas-wrap');
     const rightPanel = $('right-panel');
-    if (!mapFloat && !wrap && !tools) return;
+    const rightToggle = $('right-toggle');
+    const dock = $('field-dock');
+    if (!mapFloat && !tools) return;
 
     const reposition = () => requestAnimationFrame(positionTrialRightColumn);
     window.addEventListener('resize', reposition);
     window.addEventListener('orientationchange', () => setTimeout(reposition, 160));
     if (typeof ResizeObserver !== 'undefined') {
       if (mapFloat) new ResizeObserver(reposition).observe(mapFloat);
-      if (wrap) new ResizeObserver(reposition).observe(wrap);
       if (tools) new ResizeObserver(reposition).observe(tools);
       if (canvas) new ResizeObserver(reposition).observe(canvas);
+      if (rightToggle) new ResizeObserver(reposition).observe(rightToggle);
+      if (dock) new ResizeObserver(reposition).observe(dock);
       if (rightPanel) {
         new ResizeObserver(reposition).observe(rightPanel);
         const panelObs = new MutationObserver(reposition);
@@ -661,7 +766,7 @@
   }
 
   function hubWatcher() {
-    const overlay = $('field-journey-hub-overlay');
+    const overlay = $('field-start-hub-overlay');
     if (!overlay) return;
     const obs = new MutationObserver(() => {
       if (isHubOpen()) {
@@ -688,9 +793,17 @@
     };
   }
 
-  async function finishInspection() {
+  function finishInspection() {
     if (!isInspectionMapActive()) return;
-    const busy = $('trial-finish-btn');
+    if (typeof StopInspectionController !== 'undefined') {
+      StopInspectionController.requestStop();
+      return;
+    }
+    void legacyFinishInspection();
+  }
+
+  async function legacyFinishInspection() {
+    const busy = $('trial-stop-inspection');
     if (busy) busy.disabled = true;
     try {
       if (typeof window.scheduleProjectSave === 'function') window.scheduleProjectSave();
@@ -699,8 +812,8 @@
       stopRecSession();
       lastGeoCoords = '';
       if (typeof window.reloadFieldHubProjects === 'function') await window.reloadFieldHubProjects();
-      if (typeof window.refreshFieldJourneyHubUi === 'function') await window.refreshFieldJourneyHubUi();
-      if (typeof window.showFieldJourneyHub === 'function') window.showFieldJourneyHub();
+      if (typeof FieldProjectHub !== 'undefined') FieldProjectHub.open();
+      else if (typeof window.openProjectPanel === 'function') window.openProjectPanel();
     } catch (e) {
       console.error('[TrialShell] finish', e);
     } finally {
@@ -709,9 +822,12 @@
   }
 
   function bindFinish() {
-    const btn = $('trial-finish-btn');
+    const btn = $('trial-stop-inspection');
     if (btn) btn.addEventListener('click', () => finishInspection());
     window.fieldTrialFinishInspection = finishInspection;
+    window.fieldTrialStopRecSession = stopRecSession;
+    window.fieldTrialResetRecSession = resetRecSession;
+    window.isInspectionMapActive = isInspectionMapActive;
   }
 
   function init() {
@@ -722,7 +838,8 @@
     } catch (_) {}
     wrapHubAction('fieldHubActionNew');
     wrapHubAction('fieldHubActionContinue');
-    wrapHubAction('fieldHubOpenJourney');
+    wrapHubAction('fieldHubOpenProject');
+    wrapHubAction('submitNewProject');
     hubWatcher();
     bindGpsHudAnchor();
     bindBrandFooterAnchor();
@@ -742,6 +859,7 @@
     setTimeout(() => {
       if (isInspectionMapActive()) startRecSession();
     }, 800);
+    setTimeout(() => document.body.classList.add('field-trial-ready'), 1500);
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);

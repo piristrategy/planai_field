@@ -17,6 +17,8 @@
 // Set FIELD_MODE = false to restore full planning prototype surface.
 // ═══════════════════════════════════════════════════════════════
 const FIELD_MODE = true;
+/** Default pen width for field measure (polyline) and area (polygon) drawings. */
+const FIELD_DEFAULT_STROKE_WIDTH = 10;
 /** Claude build: Android/tablet GPS validation over http://LAN:port (not file://). */
 /** Debug UI only — must NOT gate GPS tracking, filtering, smoothing, or watchdog logic. */
 const GPS_TEST_BUILD = false;
@@ -102,10 +104,13 @@ const FIELD_DISABLED = {
 function fieldOff(key) { return FIELD_MODE && !!FIELD_DISABLED[key]; }
 
 let _fieldGpsOn = false;
-let _fieldGpsFix = null; // { lat, lon, accuracy, heading, ts }
+let _fieldGpsFix = null; // { lat, lon, accuracy, heading, ts, source? }
 let _gpsWatchId = null;
+let _gpsWatchIdNetwork = null;
+let _gpsFixSource = 'none'; // none | network | gps
 let _gpsFollow = false;
 let _mapBrowseMode = false;
+let _pendingInitialLiveCenter = false;
 let _gpsLastPanTs = 0;
 let _gpsStatus = 'off'; // off | searching | connected | weak | denied | unavailable
 let _gpsFirstFixTimer = null;
@@ -122,6 +127,7 @@ const GPS_TRACK_DUP_EPS = 1e-6;
 const GPS_STALE_FIX_MS = 12000;
 const GPS_JITTER_STANDSTILL_M = 1.6;
 const GPS_AGPS_WEAK_THRESHOLD_M = 35;
+const GPS_NETWORK_DISPLAY_MAX_M = 250;
 const GPS_LIVE_REJECT_ACCURACY_M = 120;
 const GPS_FIX_FUSE_MAX = 6;
 const GPS_AGPS_POLL_WEAK_MS = 3500;
@@ -157,6 +163,7 @@ let _gpsFixBuffer = [];
 let _gpsAgpsPollTimer = null;
 let _gpsDisplayAccuracySmooth = null;
 let _gpsAgpsHintShown = false;
+let _gpsNetworkHintShown = false;
 let _gpsHudSpeedSmooth = null;
 let _gpsHudHeadingSmooth = null;
 let _gpsHudLongPressTimer = null;
@@ -282,7 +289,7 @@ let _noteHandStrokes = [];
 let _noteHandDrawing = false;
 let _noteHandCurrent = null;
 
-const FIELD_PROJECT = { id: null, name: 'Adsız Gezi', createdAt: null };
+const FIELD_PROJECT = { id: null, name: 'Adsız Çalışma', createdAt: null, archived: false, metadata: {} };
 const PLANAI_FIELD_APP_VERSION = '1.0.0';
 
 function spatialDebugLog() {
@@ -321,8 +328,8 @@ function loadStoredAppLanguage() {
 let PA_LANG = loadStoredAppLanguage();
 const PA_I18N = {
   tr: {
-    'panel.title': 'Saha Paneli', 'panel.project': 'Gezi', 'panel.projects': 'Geziler',
-    'panel.reports': 'Saha Yolculukları',
+    'panel.title': 'Saha Paneli', 'panel.project': 'Çalışma', 'panel.projects': 'Saha Çalışmaları', 'panel.pastProjects': 'Geçmiş çalışmalar ▾',
+    'panel.reports': 'Raporlar',
     'info.title': 'Özellik bilgisi', 'info.back': 'Seçime dön', 'info.noAttrs': 'Bu öğe için ek özellik yok.',
     'info.noPick': 'Özellik yok — boş alana dokunun, panel kapanır',
     'info.measure': 'Ölçü',
@@ -353,9 +360,9 @@ const PA_I18N = {
     'gps.hud.guide': 'Hedef', 'gps.hud.debugOn': 'GPS geliştirici modu açık', 'gps.hud.debugOff': 'GPS geliştirici modu kapalı',
     'guide.go': 'Buraya Git', 'guide.arrived': 'Varıldı', 'guide.clear': 'Hedefi kaldır',
     'guide.hint': 'Düz rota hazır — HUD yönüne göre yürüyün', 'guide.needGps': 'Önce GPS\'i açın',
-    'guide.replayPoint': 'Rota noktasına git', 'guide.route': 'Düz rota',
+    'guide.trackPoint': 'Rota noktasına git', 'guide.route': 'Düz rota',
     'guide.showRoute': 'Rotayı göster', 'guide.walk': 'Bu yönde yürü',
-    'dock.projects': 'Geziler', 'dock.import': 'İçe Aktar', 'dock.gps': 'GPS', 'dock.photo': 'Foto',
+    'dock.projects': 'Saha Çalışmaları', 'dock.import': 'İçe Aktar', 'dock.gps': 'GPS', 'dock.photo': 'Foto', 'dock.video': 'Video',
     'tlbl.select': 'Seç', 'tlbl.info': 'Bilgi', 'tlbl.point': 'Nokta', 'tlbl.line': 'Ölçüm', 'tlbl.polyline': 'Kırık', 'tlbl.area': 'Alan', 'tlbl.slope': 'Eğim', 'tlbl.layers': 'Katman', 'tlbl.undo': 'Geri', 'tlbl.delete': 'Sil',
     'dock.notes': 'Notlar', 'basemap.none': 'Kapalı', 'basemap.osm': 'OSM', 'basemap.satellite': 'Uydu', 'basemap.topo': 'Topo',
     'basemap.hint.none': 'Altlık kapalı', 'basemap.hint.osm': 'OSM harita', 'basemap.hint.satellite': 'Uydu görüntüsü', 'basemap.hint.topo': 'Topoğrafya',
@@ -367,23 +374,28 @@ const PA_I18N = {
     'layer.expandList': 'Nesne listesini aç', 'layer.collapseList': 'Nesne listesini kapat',
     'layer.delete': 'Katmanı sil', 'layer.cannotDelete': 'Bu katman silinemez',
     'layer.deleteConfirm': '"{name}" ve {n} geometri silinsin mi?', 'layer.deleted': 'Katman silindi', 'layer.opacity': 'Şeffaflık',
-    'type.point': 'Nokta', 'type.field_note': 'Saha notu', 'type.field_photo': 'Fotoğraf',
+    'type.point': 'Nokta', 'type.field_note': 'Saha notu', 'type.field_photo': 'Fotoğraf', 'type.field_video': 'Video not',
     'track.start': 'Rota kaydı başladı', 'track.pause': 'Duraklatıldı', 'track.stop': 'Rota kaydedildi',
     'track.stopHud': 'ROTA DUR', 'track.stopHudHint': 'Rota durdu — GPS ve takip devam ediyor',
     'track.idle': 'Rota kaydı kapalı', 'track.recording': 'Kayıt', 'track.paused': 'Duraklatıldı',
     'track.dist': 'Mesafe', 'track.time': 'Süre', 'track.points': 'Nokta',
     'report.interactive': 'Yolculuğu paylaş veya Drive\'a kaydet',
-    'report.savedToProject': 'Yolculuk geziye kaydedildi',
+    'report.savedToProject': 'Rapor çalışmaya kaydedildi',
     'report.mapSkipped': 'Harita görüntüsü atlandı (uydu katmanı dışa aktarılamadı)',
     'report.none': 'Henüz kayıt yok — PDF veya mekansal inceleme tekrarı oluşturun',
     'report.view': 'Aç',
     'report.share': 'Paylaş',
     'report.pdf': 'PDF Rapor',
-    'report.interactiveShort': 'Yolculuk',
+    'report.interactiveShort': 'İnceleme',
+    'report.video': 'Video Rapor',
+    'report.videoShort': 'Video',
+    'report.videoReady': 'Video rapor hazır',
+    'report.videoProgress': 'Video raporu oluşturuluyor…',
+    'report.videoUnsupported': 'Bu cihazda video raporu desteklenmiyor',
     'report.html': 'Mekansal Tekrar',
     'report.viewerTitle': 'Önizleme',
     'report.playbackViewerTitle': 'Mekansal İnceleme Tekrarı',
-    'report.missing': 'Yolculuk dosyası bulunamadı',
+    'report.missing': 'Rapor dosyası bulunamadı',
     'report.demoReady': 'Demo yolculuk kaydedildi — sağ panelden açın',
     'report.demoRunning': 'Demo yolculuk hazırlanıyor…',
     'report.count': '{n} kayıt',
@@ -470,39 +482,73 @@ const PA_I18N = {
     'export.openingShare': 'Gönder menüsü açılıyor…',
     'feat.landUse': 'Alan türü', 'feat.plan': 'Plan kararı', 'feat.far': 'Emsal', 'feat.height': 'Yükseklik', 'feat.type': 'Tür',
     'autosave.idle': 'Otomatik kayıt', 'autosave.pending': '○ Kaydedilecek…', 'autosave.saving': '… Kaydediliyor',
-    'project.menu': 'Gezi', 'project.new': '+ Yeni Gezi', 'project.newName': 'Gezi adı', 'project.create': 'Oluştur', 'project.cancel': 'İptal', 'project.rename': 'Yeniden Adlandır', 'project.save': 'Kaydet',
-    'entry.tagline': 'Mekansal İnceleme Tekrar Platformu',
-    'entry.headline': 'Mekansal İnceleme Yolculuğunuza Başlayın',
+    'project.menu': 'Saha Çalışması', 'project.new': '+ Yeni Saha Çalışması', 'project.newName': 'Çalışma adı', 'project.create': 'Oluştur', 'project.cancel': 'İptal',     'project.rename': 'Yeniden Adlandır', 'project.save': 'Kaydet', 'project.saved': 'Çalışma kaydedildi',
+    'entry.tagline': 'Saha İnceleme ve Rapor Platformu',
+    'entry.headline': 'Saha İncelemenize Başlayın',
     'entry.subheadline': 'Rotaları, notları, fotoğrafları ve mekansal gözlemleri sinematik bir saha deneyimi içinde kaydedin.',
     'entry.startTitle': 'Yeni İnceleme Başlat',
     'entry.startDesc': 'GPS takibi, notlar, fotoğraflar ve mekansal tekrar ile yeni bir saha yolculuğu oluşturun.',
     'entry.continueTitle': 'İncelemeye Devam Et',
     'entry.continueDesc': 'Mevcut inceleme yolculuğunuza kaldığınız yerden devam edin.',
-    'entry.exploreTitle': 'Önceki Yolculukları Keşfet',
+    'entry.exploreTitle': 'Önceki Çalışmaları Keşfet',
     'entry.exploreDesc': 'Tamamlanan incelemeleri gözden geçirin ve saha yolculuklarını tekrar oynatın.',
-    'entry.journeyName': 'Yolculuk adı',
-    'entry.createJourney': 'Yolculuğu Başlat',
+    'entry.projectName': 'Çalışma adı',
+    'entry.createProject': 'İncelemeyi Başlat',
     'entry.back': 'Geri',
     'entry.noRecent': 'Devam edilecek kayıtlı inceleme yok — yeni bir yolculuk başlatın.',
-    'entry.noJourneys': 'Henüz kayıtlı yolculuk yok.',
-    'entry.journeysHead': 'Önceki Yolculuklar',
-    'project.reportPdf': 'PDF Rapor', 'project.reportInteractive': 'Saha Yolculuğunu Başlat',
-    'project.reportDemo': 'Demo Yolculuk Simülasyonu',
-    'project.exportZip': 'Dışa Aktar (ZIP)', 'project.importZip': 'ZIP İçe Aktar', 'project.recent': 'Son geziler',
-    'project.none': 'Henüz gezi yok',
-    'project.delete': 'Geziyi sil', 'project.deleted': 'Gezi silindi',
-    'project.head': 'Geziler', 'project.autosaveNote': 'Değişiklikler otomatik kaydedilir. Durum üst çubukta görünür.',
-    'hub.title': 'Saha Yolculuk Merkezi',
+    'entry.noProjects': 'Henüz kayıtlı çalışma yok.',
+    'entry.projectsHead': 'Önceki Çalışmalar',
+    'project.reportPdf': 'PDF Rapor', 'project.reportInteractive': 'Sinematik Rapor Oluştur',
+    'project.reportVideo': 'Video Rapor Oluştur',
+    'project.reportDemo': 'Demo İnceleme Simülasyonu',
+    'project.exportZip': 'ZIP Dışa Aktar', 'project.importZip': 'İçe Aktar', 'project.recent': 'Son çalışmalar',
+    'project.none': 'Henüz saha çalışması yok',
+    'project.delete': 'Çalışmayı sil', 'project.deleted': 'Çalışma silindi',
+    'project.deleteConfirm': 'Bu çalışma kalıcı olarak silinsin mi? Bu işlem geri alınamaz.',
+    'project.head': 'Saha Çalışmaları', 'project.autosaveNote': 'Değişiklikler otomatik kaydedilir. Durum üst çubukta görünür.',
+    'phub.active': 'Aktif Çalışmalar', 'phub.recent': 'Son Çalışmalar', 'phub.archive': 'Arşiv', 'phub.unarchive': 'Arşivden Çıkar',
+    'phub.noActive': 'Aktif çalışma yok — yeni oluşturun veya listeden seçin', 'phub.noRecent': 'Son çalışma yok',
+    'phub.noArchive': 'Arşiv boş', 'phub.lastEdited': 'Son düzenleme', 'phub.photos': 'Fotoğraf', 'phub.videos': 'Video',
+    'phub.videoNotes': 'Video Not', 'phub.notes': 'Not', 'phub.panoramas': 'Panorama', 'phub.voice': 'Sesli not', 'phub.gpsPoints': 'GPS noktası',
+    'phub.measurements': 'Ölçüm', 'phub.layers': 'Katman', 'phub.gpsRecorded': 'GPS kayıtlı', 'phub.gpsNone': 'GPS yok',
+    'phub.pdfReady': 'PDF hazır', 'phub.interactiveReady': 'İnteraktif rapor', 'phub.noReport': 'Rapor yok',
+    'phub.openProject': 'Çalışmayı Aç', 'phub.continueWork': 'Devam Et', 'phub.details': 'Detay & Raporlar', 'phub.generalInfo': 'Genel Bilgiler',
+    'phub.description': 'Açıklama', 'phub.location': 'Konum', 'phub.inspector': 'İnceleyen', 'phub.startTime': 'Başlangıç',
+    'phub.endTime': 'Bitiş', 'phub.saveInfo': 'Bilgileri Kaydet', 'phub.fieldData': 'Saha Verisi', 'phub.reports': 'Raporlar',
+    'phub.exportGeojson': 'GeoJSON Dışa Aktar', 'phub.exportGpx': 'GPX Dışa Aktar', 'phub.exportKmz': 'KMZ Dışa Aktar',
+    'phub.share': 'Paylaş', 'phub.saved': 'Kaydedildi', 'phub.archived': 'Arşivlendi', 'phub.unarchived': 'Arşivden çıkarıldı',
+    'settings.title': 'Ayarlar', 'settings.permissions': 'İzinler', 'settings.help': 'Yardım', 'settings.about': 'Hakkında',
+    'settings.offlineMaps': 'Çevrimdışı Haritalar', 'settings.storage': 'Depolama', 'settings.storageSummary': '{n} saha çalışması kayıtlı',
+    'settings.permGranted': 'İzin verildi', 'settings.permNeeds': 'İzin gerekli', 'settings.grantPermission': 'İzin Ver',
+    'settings.openSecurity': 'Güvenlik Ayarları', 'settings.deleteLocal': 'Yerel Verileri Sil',
+    'settings.deleteConfirm': 'Tüm yerel veriler silinsin mi? Bu işlem geri alınamaz.',
+    'settings.deletePinBlock': 'Önce PIN kilidini kaldırın veya verileri şifre çözülmüş halde silin.',
+    'settings.offlineHint': 'Harita karoları görüntüledikçe otomatik önbelleğe alınır.',
+    'settings.offlineCaching': 'Harita karoları önbelleğe alınıyor…',
+    'settings.offlineCached': '{n} harita karosu önbellekte',
+    'settings.location': 'Konum', 'settings.camera': 'Kamera', 'settings.microphone': 'Mikrofon',
+    'settings.restartTutorial': 'Kullanım Turunu Tekrar Başlat',
+    'settings.tutorial': 'Kullanım Turu',
+    'stop.title': 'İncelemeyi Durdur', 'stop.confirm': 'Bu saha çalışmasını sonlandırmak istediğinize emin misiniz?',
+    'stop.continue': 'Devam Et', 'stop.finish': 'Sonlandır',
+    'report.doc.panoramas.title': 'Panoramalar', 'report.doc.voiceNotes.title': 'Sesli Notlar',
+    'report.doc.videoNotes.title': 'Video Notlar', 'report.doc.layers.title': 'Katmanlar',
+    'report.doc.areas.title': 'Alanlar', 'report.doc.gpsRoute.title': 'GPS Rotası',
+    'report.doc.ai.title': 'AI Özeti', 'report.doc.ai.placeholder': 'AI inceleme özeti yakında bu bölümde görünecek.',
+    'report.doc.conclusion.title': 'Sonuç', 'report.doc.conclusion.body': 'Saha incelemesi tamamlandı. Tüm veriler bu raporda özetlenmiştir.',
+    'report.doc.panoramas.heading': 'Yön', 'report.doc.panoramas.resolution': 'Çözünürlük',
+    'hub.title': 'Saha İnceleme Merkezi',
     'hub.subtitle': 'Rotaları, gözlemleri, fotoğrafları ve saha verisini kaydedin.',
     'hub.newInspection': 'Yeni İnceleme',
     'hub.tagline': 'GPS İzleme • Fotoğraf • Ses Notları • Raporlar',
     'hub.missionNewTitle': 'Yeni İnceleme Başlat',
     'hub.missionNewSub': 'Saha verisini tek akışta kaydedin.',
-    'hub.activeJourney': 'Aktif Yolculuk',
+    'hub.activeProject': 'Aktif Çalışma',
     'hub.heroCta': 'İncelemeyi Başlat',
     'hub.featGps': 'GPS İzleme',
     'hub.featPhotoCapture': 'Fotoğraf Çekimi',
     'hub.featVoice': 'Ses Notları',
+    'hub.featVideoNote': 'Video Not',
     'hub.featReports': 'İnteraktif Raporlar',
     'hub.cardContinueEmpty': 'Aktif yolculuk yok',
     'hub.cardContinueDesc': 'Son yolculuğa devam edin.',
@@ -510,28 +556,65 @@ const PA_I18N = {
     'hub.continueInspectionCta': 'İncelemeye Devam Et',
     'trial.finish': 'İncelemeyi tamamla',
     'trial.finishCap': 'İncelemeyi<br>Tamamla',
+    'trial.stopInspection': 'İncelemeyi durdur',
+    'trial.stopLbl': 'STOP',
+    'trial.stopSub': 'İnceleme',
     'trial.sun': 'Güneş',
     'trial.sunTitle': 'Güneş modu — araç çubuklarında yüksek kontrast',
+    'trial.videoNote': 'Video Not (15 sn)',
+    'trial.panorama': 'Panoramik Foto',
+    'trial.videoTitle': 'Video not',
+    'trial.videoHint': 'Maks 15 sn · yalnızca konum notu',
+    'trial.videoSaved': 'Video not kaydedildi',
+    'trial.videoUnsupported': 'Video kaydı desteklenmiyor',
+    'trial.videoEmpty': 'Kayıt boş — tekrar deneyin',
+    'trial.videoProcessing': 'Video kaydediliyor…',
+    'trial.panoSaved': 'Panoramik foto kaydedildi',
+    'trial.panoStep': 'Panorama karesi',
+    'trial.panoStart': 'Çizgiye hizalayın, deklanşöre basın',
+    'trial.panoStartScan': 'Yön seçin, taramak için deklanşöre basın',
+    'trial.panoKeepMoving': 'Çevirmeye devam edin…',
+    'trial.panoTooFast': 'Çok hızlı',
+    'trial.panoTooSlow': 'Çok yavaş',
+    'trial.panoMoveUp': 'Yukarı kaydırın',
+    'trial.panoMoveDown': 'Aşağı kaydırın',
+    'trial.panoReturnGuide': 'Çizgiye dönün',
+    'trial.panoFailed': 'Panorama başarısız. Daha yavaş hareket edin.',
+    'trial.panoLoadingCv': 'Panorama motoru yükleniyor…',
+    'trial.panoCvFailed': 'Panorama motoru yüklenemedi',
+    'trial.panoScanLeft': 'Telefonu yavaşça sola çevirin (~15°)',
+    'trial.panoScanRight': 'Telefonu yavaşça sağa çevirin (~15°)',
+    'trial.panoScanFallback': 'Şerit boyunca çok yavaş çevirin',
+    'trial.panoTooFew': 'Tekrar tarayın — daha yavaş çevirin',
+    'trial.panoFrames': 'kare',
+    'trial.panoPanLeft': 'Çizgi boyunca yavaşça sola çevirin, tekrar çekin',
+    'trial.panoPanRight': 'Çizgi boyunca yavaşça sağa çevirin, tekrar çekin',
+    'trial.panoStitch': 'Birleştiriliyor…',
+    'trial.panoModeOn': 'Panorama modu — film şeridi boyunca tarayın',
+    'trial.gpsForVideo': 'Video not için GPS açıldı',
+    'trial.videoDur': 'Süre',
+    'type.field_video': 'Video not',
     'trial.locateCoach': 'Canlı konumunuzu görmek için <strong>sağdaki bu butona</strong> dokunun.',
+    'trial.locateCoachPanned': 'Haritayı kaydırdınız — konuma dönmek için <strong>sağdaki butona</strong> dokunun. GPS rotası kayda devam ediyor.',
     'trial.locateBtn': 'Canlı konum',
     'hub.openFailed': 'İnceleme açılamadı. PIN varsa kilidi açın veya yeni inceleme başlatın.',
     'hub.noSavedInspection': 'Kayıtlı inceleme bulunamadı.',
     'hub.snapshotMissing': 'İnceleme verisi eksik veya kilitli.',
     'hub.saveFailed': 'İnceleme kaydedilemedi. Kapatmadan önce tekrar deneyin.',
     'hub.startInspectionCta': 'Yeni İnceleme Başlat',
-    'hub.archiveLink': 'Tüm Yolculukları Gör',
+    'hub.archiveLink': 'Tüm Çalışmaları Gör',
     'hub.lastActivity': 'Son aktivite:',
-    'hub.recentKicker': 'Son Yolculuklar',
-    'hub.viewAllJourneys': 'Tüm Yolculukları Gör',
+    'hub.recentKicker': 'Son Çalışmalar',
+    'hub.viewAllProjects': 'Tüm Çalışmaları Gör',
     'hub.recentEmpty': 'Başka kayıtlı yolculuk yok',
-    'hub.colName': 'Yolculuk',
+    'hub.colName': 'Çalışma',
     'hub.colDistance': 'Mesafe',
     'hub.colPhotos': 'Fotoğraf',
     'hub.colDate': 'Tarih',
     'hub.datasetImport': 'Veri İçe Aktar',
     'hub.importFormats': 'PlanGML · GML · GeoTIFF · KML · KMZ · GeoJSON',
     'hub.importCtaFull': 'Veri İçe Aktar',
-    'hub.asideJourneys': 'Yolculuk',
+    'hub.asideProjects': 'Çalışma',
     'hub.asidePhotos': 'Fotoğraf',
     'hub.asideNotes': 'Not',
     'hub.asideDistance': 'Mesafe',
@@ -572,7 +655,7 @@ const PA_I18N = {
     'gate.pinShort': 'PIN 4–12 karakter olmalı',
     'gate.forgot': 'PIN\'i unuttum',
     'gate.setupRecoveryNote': 'Kurtarma kodu yalnızca bir kez gösterilir. Saha verileriniz silinmez.',
-    'gate.recoverSub': 'Yolculuklarınız korunur. Yeni PIN için kurtarma kodunuzu kullanın.',
+    'gate.recoverSub': 'Saha çalışmalarınız korunur. Yeni PIN için kurtarma kodunuzu kullanın.',
     'gate.recoverUseCode': 'Kurtarma kodu ile PIN sıfırla',
     'gate.recoverCodeSub': 'PIN oluştururken kaydettiğiniz kurtarma kodunu girin.',
     'gate.recoveryCode': 'Kurtarma kodu',
@@ -656,14 +739,17 @@ const PA_I18N = {
     'import.err.noGeom': 'Dosyada görüntülenebilir geometri bulunamadı',
     'report.pdfReady': 'PDF rapor hazır',
     'report.interactiveReady': 'Mekansal inceleme tekrarı hazır',
-    'report.journeyBundleReady': 'Yolculuk ve PDF rapor kaydedildi',
+    'report.projectBundleReady': 'Çalışma ve PDF rapor kaydedildi',
     'report.previewFirst': 'Yolculuğu önizleyin, kaydedin veya paylaşın',
     'report.doc.titleSuffix': 'PlanAI Field Raporu',
     'report.doc.subtitle': 'Saha İnceleme Raporu',
-    'report.doc.projectDefault': 'Saha Gezisi',
-    'report.doc.cover.project': 'Gezi',
+    'report.doc.projectDefault': 'Saha Çalışması',
+    'report.doc.cover.project': 'Çalışma',
     'report.doc.cover.date': 'Tarih',
     'report.doc.cover.time': 'Saat',
+    'report.doc.cover.startTime': 'Başlangıç',
+    'report.doc.cover.endTime': 'Bitiş',
+    'report.doc.cover.location': 'Konum',
     'report.doc.cover.user': 'Kullanıcı',
     'report.doc.cover.center': 'Merkez koordinat',
     'report.doc.cover.totalObjects': 'Toplam nesne',
@@ -674,15 +760,15 @@ const PA_I18N = {
     'report.doc.context.temperature': 'Sıcaklık',
     'report.doc.context.weather': 'Hava durumu',
     'report.doc.context.coords': 'Koordinat',
-    'report.doc.summary.title': 'Gezi Özeti',
+    'report.doc.summary.title': 'Çalışma Özeti',
     'report.doc.summary.photos': 'Fotoğraf',
     'report.doc.summary.notes': 'Not',
     'report.doc.summary.measured': 'Ölçülü çizim',
     'report.doc.summary.imports': 'İçe aktarım',
     'report.doc.summary.totalLine': 'Toplam ölçüm uzunluğu',
     'report.doc.summary.totalArea': 'Toplam alan',
-    'report.doc.projectInfo': 'Gezi bilgisi',
-    'report.doc.projectId': 'Gezi ID',
+    'report.doc.projectInfo': 'Çalışma bilgisi',
+    'report.doc.projectId': 'Çalışma ID',
     'report.doc.created': 'Oluşturulma',
     'report.doc.updated': 'Son güncelleme',
     'report.doc.map.title': 'Harita Görünümü',
@@ -698,6 +784,12 @@ const PA_I18N = {
     'report.doc.measure.kindArea': 'Alan',
     'report.doc.measure.empty': 'Ölçülü çizim yok',
     'report.doc.photos.title': 'Fotoğraflar',
+    'report.doc.videos.title': 'Video notlar',
+    'report.doc.videos.videoNo': 'Video no',
+    'report.doc.videos.duration': 'Süre',
+    'report.doc.videos.empty': 'Video notu yok',
+    'report.doc.videos.interactiveHint': 'Tam video interaktif raporda oynatılır',
+    'report.doc.map.routeCaption': 'Saha çalışması GPS rotası ve kayıt noktaları',
     'report.doc.photos.noImage': 'Görsel yok',
     'report.doc.photos.photoNo': 'Foto No',
     'report.doc.photos.coordinate': 'Koordinat',
@@ -715,7 +807,7 @@ const PA_I18N = {
     'report.doc.tech.template': 'Rapor şablonu',
     'report.doc.tech.gpsInstant': 'GPS hassasiyeti (anlık)',
     'report.doc.tech.generated': 'Rapor oluşturulma',
-    'report.doc.progress.collect': 'Gezi verisi toplanıyor…',
+    'report.doc.progress.collect': 'Saha verisi toplanıyor…',
     'report.doc.progress.map': 'Harita görüntüsü alınıyor…',
     'report.doc.progress.photos': 'Fotoğraflar işleniyor…',
     'report.doc.progress.notes': 'Notlar işleniyor…',
@@ -727,7 +819,7 @@ const PA_I18N = {
     'point.deleteConfirm': 'Nokta {n} silinsin mi?', 'point.deleted': 'Nokta silindi',
     'photo.deleteConfirm': '{name} silinsin mi?', 'photo.deleted': 'Fotoğraf silindi',
     'obj.deleteConfirm': '{name} silinsin mi?', 'obj.deleted': 'Öğe silindi',
-    'photo.desc': 'Açıklama', 'photo.voice': '🎤 Sesli not', 'photo.noVoice': 'Ses kaydı yok',
+    'photo.desc': 'Açıklama', 'photo.noteLabel': 'Not', 'photo.voice': '🎤 Sesli not', 'photo.noVoice': 'Ses kaydı yok',
     'photo.record': '🎤 Kaydet', 'photo.play': '▶ Oynat', 'photo.delVoice': '🗑 Sil',
     'photo.centerMap': '🎯 Ortala', 'photo.save': '💾 Kaydet', 'photo.delete': '🗑 Sil',
     'photo.micDenied': 'Mikrofon izni verilmedi — tekrar deneyin',
@@ -745,6 +837,7 @@ const PA_I18N = {
     'gps.hint.deniedHelp': 'Konum izni gerekli. Tarayıcı kilit → Site ayarları → Konum → İzin ver.',
     'gps.hint.waiting': 'GPS sinyali bekleniyor — açık alanda deneyin',
     'gps.hint.agpsWeak': 'Zayıf GPS — AGPS konum iyileştiriliyor, açık alanda bekleyin',
+    'gps.hint.networkCoarse': 'Ağ konumu (GSM/Wi‑Fi) — GPS kesinleşiyor',
     'gps.hint.on': 'GPS açıldı — konum aranıyor', 'gps.hint.off': 'GPS durduruldu',
     'gps.hint.followOn': 'GPS ve harita takibi açıldı', 'gps.hint.noFix': 'Konum henüz alınamadı — bekleyin',
     'gps.hint.openFirst': 'Önce GPS\'i açın', 'gps.hint.centered': 'Merkeze gidildi',
@@ -756,8 +849,8 @@ const PA_I18N = {
     'draw.widthWithVal': 'Kalınlık · {n}px',
     'draw.sizeWithVal': 'Boyut · {n}px',
     'draw.opacityWithVal': 'Şeffaflık · {n}%',
-    'project.untitled': 'Adsız Gezi',
-    'project.namePrefix': 'Saha Yolculuğu',
+    'project.untitled': 'Adsız Çalışma',
+    'project.namePrefix': 'Saha Çalışması',
     'common.confirm': 'Onayla', 'common.cancel': 'İptal',
     'ctx.pointLabel': 'Nokta #{n}',
     'photo.openCamera': '📷 Kamerayı Aç', 'photo.fromGallery': '🖼 Galeriden Seç', 'photo.cancelSheet': 'İptal',
@@ -775,8 +868,8 @@ const PA_I18N = {
     'onboard.badge': 'Kullanım turu',
     'onboard.welcome.title': 'PlanAI Field\'a hoş geldiniz',
     'onboard.welcome.body': 'Saha incelemenizi adım adım öğrenin. İkonların yerini göstererek kısa bir tanıtım turu atalım.',
-    'onboard.s1.title': '1 · Gezi oluştur',
-    'onboard.s1.body': 'Alttaki Geziler düğmesinden yeni gezi oluşturun veya son gezilerden birini açın. Tüm saha verileri geziye kaydedilir.',
+    'onboard.s1.title': '1 · Çalışma oluştur',
+    'onboard.s1.body': 'Alttaki Saha Çalışmaları düğmesinden yeni çalışma oluşturun veya son çalışmalardan birini açın. Tüm saha verileri çalışmaya kaydedilir.',
     'onboard.s2.title': '2 · İçe aktar',
     'onboard.s2.body': 'KML, KMZ, GML, GeoJSON, SHP, GeoTIFF veya DXF dosyalarını İçe Aktar ile haritaya ekleyin. WhatsApp veya Drive\'dan paylaşılan dosyalar da açılabilir.',
     'onboard.s3.title': '3 · Bilgi aracı',
@@ -804,7 +897,7 @@ const PA_I18N = {
     'onboard.s14.title': '14 · Renk ve kalınlık',
     'onboard.s14.body': 'Çizim rengi ve kalınlığını sağ panelden ayarlayın. Bir çizgi veya poligon seçtiğinizde aynı panelden düzenleyebilirsiniz.',
     'onboard.s15.title': '15 · Mekansal Hikâye Anlatımı',
-    'onboard.s15.body': 'Geziler menüsünden PDF saha özeti veya mekansal inceleme tekrarı oluşturun; WhatsApp, Mail veya Drive ile paylaşın.',
+    'onboard.s15.body': 'Saha Çalışmaları menüsünden PDF saha özeti veya mekansal inceleme oynatması oluşturun; WhatsApp, Mail veya Drive ile paylaşın.',
     'offline.badge': 'Çevrimdışı',
     'offline.tilesCached': 'Harita önbelleği kullanılıyor',
     'onboard.start': 'Tura başla',
@@ -814,11 +907,11 @@ const PA_I18N = {
     'onboard.done': 'Tamam',
     'onboard.stepOf': '{n} / {t}',
     'onboard.finished': 'Tanıtım tamamlandı — iyi çalışmalar!',
-    'onboard.replay': 'Kullanım turunu tekrar göster',
+    'onboard.showTutorial': 'Kullanım turunu tekrar göster',
   },
   en: {
-    'panel.title': 'Field Panel', 'panel.project': 'Journey', 'panel.projects': 'Journeys',
-    'panel.reports': 'Field Journeys',
+    'panel.title': 'Field Panel', 'panel.project': 'Project', 'panel.projects': 'Field Projects', 'panel.pastProjects': 'Past projects ▾',
+    'panel.reports': 'Reports',
     'info.title': 'Feature info', 'info.back': 'Back to select', 'info.noAttrs': 'No attributes for this feature.',
     'info.noPick': 'No feature — tap empty map to close panel',
     'info.measure': 'Measure',
@@ -849,75 +942,146 @@ const PA_I18N = {
     'gps.hud.guide': 'Target', 'gps.hud.debugOn': 'GPS developer mode on', 'gps.hud.debugOff': 'GPS developer mode off',
     'guide.go': 'Go here', 'guide.arrived': 'Arrived', 'guide.clear': 'Clear target',
     'guide.hint': 'Direct route ready — walk per HUD bearing', 'guide.needGps': 'Turn on GPS first',
-    'guide.replayPoint': 'Go to track point', 'guide.route': 'Direct route',
+    'guide.trackPoint': 'Go to track point', 'guide.route': 'Direct route',
     'guide.showRoute': 'Show route', 'guide.walk': 'Walk this way',
-    'dock.projects': 'Journeys', 'dock.import': 'Import', 'dock.gps': 'GPS', 'dock.photo': 'Photo',
+    'dock.projects': 'Field Projects', 'dock.import': 'Import', 'dock.gps': 'GPS', 'dock.photo': 'Photo', 'dock.video': 'Video',
     'tlbl.select': 'Select', 'tlbl.info': 'Info', 'tlbl.point': 'Point', 'tlbl.line': 'Measure', 'tlbl.polyline': 'Polyline', 'tlbl.area': 'Area', 'tlbl.slope': 'Slope', 'tlbl.layers': 'Layers', 'tlbl.undo': 'Undo', 'tlbl.delete': 'Delete',
     'dock.notes': 'Notes', 'basemap.none': 'Off', 'basemap.osm': 'OSM', 'basemap.satellite': 'Satellite', 'basemap.topo': 'Topo',
     'basemap.hint.none': 'Basemap off', 'basemap.hint.osm': 'OSM map', 'basemap.hint.satellite': 'Satellite imagery', 'basemap.hint.topo': 'Topography',
     'layer.sketch': 'Field', 'layer.points': 'Points', 'layer.imported': 'Other imports', 'layer.photos': 'Photos', 'layer.notes': 'Notes', 'layer.gps': 'GPS track',
-    'project.menu': 'Journey', 'project.new': '+ New journey', 'project.newName': 'Journey name', 'project.create': 'Create', 'project.cancel': 'Cancel', 'project.rename': 'Rename', 'project.save': 'Save',
+    'project.menu': 'Field Project', 'project.new': '+ New Field Project', 'project.newName': 'Project name', 'project.create': 'Create', 'project.cancel': 'Cancel',     'project.rename': 'Rename', 'project.save': 'Save', 'project.saved': 'Project saved',
     'entry.tagline': 'Spatial Inspection Playback Platform',
-    'entry.headline': 'Start Your Spatial Inspection Journey',
+    'entry.headline': 'Start Your Field Inspection',
     'entry.subheadline': 'Capture routes, notes, photos and spatial observations within a cinematic field experience.',
     'entry.startTitle': 'Start New Inspection',
-    'entry.startDesc': 'Create a new field journey with GPS tracking, notes, photos and spatial playback.',
+    'entry.startDesc': 'Create a new field project with GPS tracking, notes, photos and spatial playback.',
     'entry.continueTitle': 'Continue Inspection',
-    'entry.continueDesc': 'Resume an existing inspection journey and continue spatial playback.',
-    'entry.exploreTitle': 'Explore Previous Journeys',
-    'entry.exploreDesc': 'Review completed inspections and replay field journeys.',
-    'entry.journeyName': 'Journey name',
-    'entry.createJourney': 'Start Journey',
+    'entry.continueDesc': 'Resume an existing field project and continue spatial playback.',
+    'entry.exploreTitle': 'Explore Previous Projects',
+    'entry.exploreDesc': 'Review completed inspections and open field projects.',
+    'entry.projectName': 'Project name',
+    'entry.createProject': 'Start Inspection',
     'entry.back': 'Back',
-    'entry.noRecent': 'No saved inspection to continue — start a new journey.',
-    'entry.noJourneys': 'No saved journeys yet.',
-    'entry.journeysHead': 'Previous Journeys',
-    'project.reportPdf': 'PDF Report', 'project.reportInteractive': 'Start Field Journey',
-    'project.reportDemo': 'Demo Journey Simulation',
-    'project.exportZip': 'Export ZIP', 'project.importZip': 'Import ZIP', 'project.recent': 'Recent journeys',
-    'project.none': 'No journeys yet',
-    'project.delete': 'Delete journey', 'project.deleted': 'Journey deleted',
-    'project.head': 'Journeys', 'project.autosaveNote': 'Changes autosave (IndexedDB). Status shown in top bar.',
-    'hub.title': 'Field Journey Hub',
+    'entry.noRecent': 'No saved inspection to continue — start a new project.',
+    'entry.noProjects': 'No saved projects yet.',
+    'entry.projectsHead': 'Previous Projects',
+    'project.reportPdf': 'PDF Report', 'project.reportInteractive': 'Create Cinematic Report',
+    'project.reportVideo': 'Create Video Report',
+    'project.reportDemo': 'Demo Inspection Simulation',
+    'project.exportZip': 'Export ZIP', 'project.importZip': 'Import', 'project.recent': 'Recent projects',
+    'project.none': 'No field projects yet',
+    'project.delete': 'Delete project', 'project.deleted': 'Project deleted',
+    'project.deleteConfirm': 'Delete this project permanently? This cannot be undone.',
+    'project.head': 'Field Projects', 'project.autosaveNote': 'Changes autosave (IndexedDB). Status shown in top bar.',
+    'phub.active': 'Active Projects', 'phub.recent': 'Recent Projects', 'phub.archive': 'Archive', 'phub.unarchive': 'Unarchive',
+    'phub.noActive': 'No active project — create one or pick from the list', 'phub.noRecent': 'No recent projects',
+    'phub.noArchive': 'Archive is empty', 'phub.lastEdited': 'Last edited', 'phub.photos': 'Photos', 'phub.videos': 'Videos',
+    'phub.videoNotes': 'Video Notes', 'phub.notes': 'Notes', 'phub.panoramas': 'Panoramas', 'phub.voice': 'Voice notes', 'phub.gpsPoints': 'GPS points',
+    'phub.measurements': 'Measurements', 'phub.layers': 'Layers', 'phub.gpsRecorded': 'GPS recorded', 'phub.gpsNone': 'No GPS',
+    'phub.pdfReady': 'PDF ready', 'phub.interactiveReady': 'Interactive report', 'phub.noReport': 'No report',
+    'phub.openProject': 'Open Project', 'phub.continueWork': 'Continue', 'phub.details': 'Details & Reports', 'phub.generalInfo': 'General Information',
+    'phub.description': 'Description', 'phub.location': 'Location', 'phub.inspector': 'Reviewer', 'phub.startTime': 'Start',
+    'phub.endTime': 'End', 'phub.saveInfo': 'Save Info', 'phub.fieldData': 'Field Data', 'phub.reports': 'Reports',
+    'phub.exportGeojson': 'Export GeoJSON', 'phub.exportGpx': 'Export GPX', 'phub.exportKmz': 'Export KMZ',
+    'phub.share': 'Share', 'phub.saved': 'Saved', 'phub.archived': 'Archived', 'phub.unarchived': 'Unarchived',
+    'settings.title': 'Settings', 'settings.permissions': 'Permissions', 'settings.help': 'Help', 'settings.about': 'About',
+    'settings.offlineMaps': 'Offline Maps', 'settings.storage': 'Storage', 'settings.storageSummary': '{n} field projects saved',
+    'settings.permGranted': 'Granted', 'settings.permNeeds': 'Needs permission', 'settings.grantPermission': 'Grant Permission',
+    'settings.openSecurity': 'Security Settings', 'settings.deleteLocal': 'Delete Local Data',
+    'settings.deleteConfirm': 'Delete all local data? This cannot be undone.',
+    'settings.deletePinBlock': 'Remove PIN lock first or unlock before deleting encrypted data.',
+    'settings.offlineHint': 'Map tiles are cached automatically as you view the map.',
+    'settings.offlineCaching': 'Caching map tiles…',
+    'settings.offlineCached': '{n} map tiles cached',
+    'settings.location': 'Location', 'settings.camera': 'Camera', 'settings.microphone': 'Microphone',
+    'settings.restartTutorial': 'Restart Tutorial',
+    'settings.tutorial': 'Usage Tour',
+    'stop.title': 'Stop Inspection', 'stop.confirm': 'Are you sure you want to end this field project?',
+    'stop.continue': 'Continue', 'stop.finish': 'End Inspection',
+    'report.doc.panoramas.title': 'Panoramas', 'report.doc.voiceNotes.title': 'Voice Notes',
+    'report.doc.videoNotes.title': 'Video Notes', 'report.doc.layers.title': 'Layers',
+    'report.doc.areas.title': 'Areas', 'report.doc.gpsRoute.title': 'GPS Route',
+    'report.doc.ai.title': 'AI Summary', 'report.doc.ai.placeholder': 'AI inspection summary will appear here in a future release.',
+    'report.doc.conclusion.title': 'Conclusion', 'report.doc.conclusion.body': 'Field inspection completed. All collected data is summarized in this report.',
+    'report.doc.panoramas.heading': 'Heading', 'report.doc.panoramas.resolution': 'Resolution',
+    'hub.title': 'Field Inspection Hub',
     'hub.subtitle': 'Capture routes, observations, photos and field intelligence.',
     'hub.newInspection': 'New Inspection',
     'hub.tagline': 'GPS Tracking • Photos • Voice Notes • Reports',
     'hub.missionNewTitle': 'Start New Inspection',
     'hub.missionNewSub': 'Capture field data in one simple workflow.',
-    'hub.activeJourney': 'Active Journey',
+    'hub.activeProject': 'Active Project',
     'hub.heroCta': 'Start Inspection',
     'hub.featGps': 'GPS Tracking',
     'hub.featPhotoCapture': 'Photo Capture',
     'hub.featVoice': 'Voice Notes',
+    'hub.featVideoNote': 'Video Note',
     'hub.featReports': 'Interactive Reports',
-    'hub.cardContinueEmpty': 'No active journey',
-    'hub.cardContinueDesc': 'Resume your latest journey.',
+    'hub.cardContinueEmpty': 'No active project',
+    'hub.cardContinueDesc': 'Resume your latest project.',
     'hub.continueCta': 'Continue',
     'hub.continueInspectionCta': 'Continue Inspection',
     'trial.finish': 'Complete Inspection',
     'trial.finishCap': 'Complete<br>Inspection',
+    'trial.stopInspection': 'Stop inspection',
+    'trial.stopLbl': 'STOP',
+    'trial.stopSub': 'Inspection',
     'trial.sun': 'Sun',
     'trial.sunTitle': 'Sun mode — high contrast toolbars',
+    'trial.videoNote': 'Video Note (15s)',
+    'trial.panorama': 'Panorama Photo',
+    'trial.videoTitle': 'Video note',
+    'trial.videoHint': 'Max 15s · location note only',
+    'trial.videoSaved': 'Video note saved',
+    'trial.videoUnsupported': 'Video recording not supported',
+    'trial.videoEmpty': 'Empty recording — try again',
+    'trial.videoProcessing': 'Saving video…',
+    'trial.panoSaved': 'Panorama saved',
+    'trial.panoStep': 'Panorama frame',
+    'trial.panoStart': 'Align with the line, tap shutter',
+    'trial.panoStartScan': 'Choose direction, tap shutter to scan',
+    'trial.panoKeepMoving': 'Keep moving…',
+    'trial.panoTooFast': 'Too fast',
+    'trial.panoTooSlow': 'Too slow',
+    'trial.panoMoveUp': 'Move up',
+    'trial.panoMoveDown': 'Move down',
+    'trial.panoReturnGuide': 'Return to guide',
+    'trial.panoFailed': 'Panorama failed. Please move slower.',
+    'trial.panoLoadingCv': 'Loading panorama engine…',
+    'trial.panoCvFailed': 'Panorama engine unavailable',
+    'trial.panoScanLeft': 'Turn phone slowly left (~15°)',
+    'trial.panoScanRight': 'Turn phone slowly right (~15°)',
+    'trial.panoScanFallback': 'Pan very slowly along the strip',
+    'trial.panoTooFew': 'Scan again — pan more slowly',
+    'trial.panoFrames': 'frames',
+    'trial.panoPanLeft': 'Slowly pan left along the line, capture again',
+    'trial.panoPanRight': 'Slowly pan right along the line, capture again',
+    'trial.panoStitch': 'Stitching…',
+    'trial.panoModeOn': 'Panorama mode — scan along the film strip',
+    'trial.gpsForVideo': 'GPS enabled for video note',
+    'trial.videoDur': 'Duration',
+    'type.field_video': 'Video note',
     'trial.locateCoach': 'Click <strong>this button on the right</strong> for live location',
+    'trial.locateCoachPanned': 'You panned the map — tap <strong>the button on the right</strong> to return to your location. GPS route recording continues.',
     'trial.locateBtn': 'Live location',
     'hub.openFailed': 'Could not open inspection. Unlock PIN if required, or start a new inspection.',
     'hub.noSavedInspection': 'No saved inspection found.',
     'hub.snapshotMissing': 'Inspection data is missing or locked.',
     'hub.saveFailed': 'Inspection could not be saved. Try again before closing the app.',
     'hub.startInspectionCta': 'Start New Inspection',
-    'hub.archiveLink': 'View All Journeys',
+    'hub.archiveLink': 'View All Projects',
     'hub.lastActivity': 'Last activity:',
-    'hub.recentKicker': 'Recent Journeys',
-    'hub.viewAllJourneys': 'View All Journeys',
-    'hub.recentEmpty': 'No other saved journeys',
-    'hub.colName': 'Journey',
+    'hub.recentKicker': 'Recent Projects',
+    'hub.viewAllProjects': 'View All Projects',
+    'hub.recentEmpty': 'No other saved projects',
+    'hub.colName': 'Project',
     'hub.colDistance': 'Distance',
     'hub.colPhotos': 'Photos',
     'hub.colDate': 'Date',
     'hub.datasetImport': 'Dataset Import',
     'hub.importFormats': 'PlanGML · GML · GeoTIFF · KML · KMZ · GeoJSON',
     'hub.importCtaFull': 'Import Dataset',
-    'hub.asideJourneys': 'Journeys',
+    'hub.asideProjects': 'Projects',
     'hub.asidePhotos': 'Photos',
     'hub.asideNotes': 'Notes',
     'hub.asideDistance': 'Distance',
@@ -958,7 +1122,7 @@ const PA_I18N = {
     'gate.pinShort': 'PIN must be 4–12 characters',
     'gate.forgot': 'Forgot PIN?',
     'gate.setupRecoveryNote': 'A recovery code is shown once. Your field data is never deleted.',
-    'gate.recoverSub': 'Your journeys are preserved. Use your recovery code to set a new PIN.',
+    'gate.recoverSub': 'Your field projects are preserved. Use your recovery code to set a new PIN.',
     'gate.recoverUseCode': 'Reset PIN with recovery code',
     'gate.recoverCodeSub': 'Enter the recovery code you saved when creating your PIN.',
     'gate.recoveryCode': 'Recovery code',
@@ -984,29 +1148,34 @@ const PA_I18N = {
     'layer.expandList': 'Expand feature list', 'layer.collapseList': 'Collapse feature list',
     'layer.delete': 'Delete layer', 'layer.cannotDelete': 'Cannot delete this layer',
     'layer.deleteConfirm': 'Delete "{name}" and {n} features?', 'layer.deleted': 'Layer deleted', 'layer.opacity': 'Opacity',
-    'type.point': 'Point', 'type.field_note': 'Field note', 'type.field_photo': 'Photo',
+    'type.point': 'Point', 'type.field_note': 'Field note', 'type.field_photo': 'Photo', 'type.field_video': 'Video note',
     'track.start': 'Track recording started', 'track.pause': 'Paused', 'track.stop': 'Track saved',
     'track.stopHud': 'STOP ROUTE', 'track.stopHudHint': 'Route stopped — GPS and follow still on',
     'track.idle': 'Track recording off', 'track.recording': 'Recording', 'track.paused': 'Paused',
     'track.dist': 'Distance', 'track.time': 'Duration', 'track.points': 'Points',
-    'report.interactive': 'Share journey or save to Drive',
-    'report.savedToProject': 'Journey saved',
+    'report.interactive': 'Share report or save to Drive',
+    'report.savedToProject': 'Saved to project',
     'report.mapSkipped': 'Map snapshot skipped (basemap could not be exported)',
-    'report.none': 'No journeys yet — create PDF or spatial inspection playback',
+    'report.none': 'No reports yet — create PDF or spatial inspection playback',
     'report.view': 'Open',
     'report.share': 'Share',
     'report.pdf': 'PDF Report',
-    'report.interactiveShort': 'Journey',
+    'report.interactiveShort': 'Inspection',
+    'report.video': 'Video Report',
+    'report.videoShort': 'Video',
+    'report.videoReady': 'Video report ready',
+    'report.videoProgress': 'Building video report…',
+    'report.videoUnsupported': 'Video report is not supported on this device',
     'report.html': 'Spatial Playback',
     'report.viewerTitle': 'Preview',
     'report.playbackViewerTitle': 'Spatial Inspection Playback',
-    'report.missing': 'Journey file not found',
-    'report.demoReady': 'Demo journey saved — open from the right panel',
-    'report.demoRunning': 'Preparing demo journey…',
-    'report.count': '{n} journeys',
+    'report.missing': 'Report file not found',
+    'report.demoReady': 'Demo inspection saved — open from the right panel',
+    'report.demoRunning': 'Preparing demo inspection…',
+    'report.count': '{n} reports',
     'report.delete': 'Delete',
-    'report.deleted': 'Journey deleted',
-    'report.deleteConfirm': 'Delete this journey?',
+    'report.deleted': 'Report deleted',
+    'report.deleteConfirm': 'Delete this report?',
     'export.sheetTitle': 'Send file',
     'export.sendFile': 'Send file',
     'export.sendFileHint': 'WhatsApp, Mail, Drive, Bluetooth…',
@@ -1087,68 +1256,108 @@ const PA_I18N = {
     'export.openingShare': 'Opening share menu…',
     'feat.landUse': 'Land use', 'feat.plan': 'Plan decision', 'feat.far': 'FAR', 'feat.height': 'Height', 'feat.type': 'Type',
     'autosave.idle': 'Autosave', 'autosave.pending': '○ Pending save…', 'autosave.saving': '… Saving',
-    'project.menu': 'Journey', 'project.new': '+ New journey', 'project.newName': 'Journey name', 'project.create': 'Create', 'project.cancel': 'Cancel', 'project.rename': 'Rename', 'project.save': 'Save',
+    'project.menu': 'Field Project', 'project.new': '+ New Field Project', 'project.newName': 'Project name', 'project.create': 'Create', 'project.cancel': 'Cancel',     'project.rename': 'Rename', 'project.save': 'Save', 'project.saved': 'Project saved',
     'entry.tagline': 'Spatial Inspection Playback Platform',
-    'entry.headline': 'Start Your Spatial Inspection Journey',
+    'entry.headline': 'Start Your Field Inspection',
     'entry.subheadline': 'Capture routes, notes, photos and spatial observations within a cinematic field experience.',
     'entry.startTitle': 'Start New Inspection',
-    'entry.startDesc': 'Create a new field journey with GPS tracking, notes, photos and spatial playback.',
+    'entry.startDesc': 'Create a new field project with GPS tracking, notes, photos and spatial playback.',
     'entry.continueTitle': 'Continue Inspection',
-    'entry.continueDesc': 'Resume an existing inspection journey and continue spatial playback.',
-    'entry.exploreTitle': 'Explore Previous Journeys',
-    'entry.exploreDesc': 'Review completed inspections and replay field journeys.',
-    'entry.journeyName': 'Journey name',
-    'entry.createJourney': 'Start Journey',
+    'entry.continueDesc': 'Resume an existing field project and continue spatial playback.',
+    'entry.exploreTitle': 'Explore Previous Projects',
+    'entry.exploreDesc': 'Review completed inspections and open field projects.',
+    'entry.projectName': 'Project name',
+    'entry.createProject': 'Start Inspection',
     'entry.back': 'Back',
-    'entry.noRecent': 'No saved inspection to continue — start a new journey.',
-    'entry.noJourneys': 'No saved journeys yet.',
-    'entry.journeysHead': 'Previous Journeys',
-    'project.reportPdf': 'PDF Report', 'project.reportInteractive': 'Start Field Journey',
-    'project.reportDemo': 'Demo Journey Simulation',
-    'project.exportZip': 'Export ZIP', 'project.importZip': 'Import ZIP', 'project.recent': 'Recent journeys',
-    'project.none': 'No journeys yet',
-    'project.delete': 'Delete journey', 'project.deleted': 'Journey deleted',
-    'project.head': 'Journeys', 'project.autosaveNote': 'Changes autosave to IndexedDB. Status is shown in the top bar.',
-    'hub.title': 'Field Journey Hub',
+    'entry.noRecent': 'No saved inspection to continue — start a new project.',
+    'entry.noProjects': 'No saved projects yet.',
+    'entry.projectsHead': 'Previous Projects',
+    'project.reportPdf': 'PDF Report', 'project.reportInteractive': 'Create Cinematic Report',
+    'project.reportVideo': 'Create Video Report',
+    'project.reportDemo': 'Demo Inspection Simulation',
+    'project.exportZip': 'Export ZIP', 'project.importZip': 'Import ZIP', 'project.recent': 'Recent projects',
+    'project.none': 'No field projects yet',
+    'project.delete': 'Delete project', 'project.deleted': 'Project deleted',
+    'project.deleteConfirm': 'Delete this project permanently? This cannot be undone.',
+    'project.head': 'Field Projects', 'project.autosaveNote': 'Changes autosave to IndexedDB. Status is shown in the top bar.',
+    'hub.title': 'Field Inspection Hub',
     'hub.subtitle': 'Capture routes, observations, photos and field intelligence.',
     'hub.newInspection': 'New Inspection',
     'hub.tagline': 'GPS Tracking • Photos • Voice Notes • Reports',
     'hub.missionNewTitle': 'Start New Inspection',
     'hub.missionNewSub': 'Capture field data in one simple workflow.',
-    'hub.activeJourney': 'Active Journey',
+    'hub.activeProject': 'Active Project',
     'hub.heroCta': 'Start Inspection',
     'hub.featGps': 'GPS Tracking',
     'hub.featPhotoCapture': 'Photo Capture',
     'hub.featVoice': 'Voice Notes',
+    'hub.featVideoNote': 'Video Note',
     'hub.featReports': 'Interactive Reports',
-    'hub.cardContinueEmpty': 'No active journey',
-    'hub.cardContinueDesc': 'Resume your latest journey.',
+    'hub.cardContinueEmpty': 'No active project',
+    'hub.cardContinueDesc': 'Resume your latest project.',
     'hub.continueCta': 'Continue',
     'hub.continueInspectionCta': 'Continue Inspection',
     'trial.finish': 'Complete Inspection',
     'trial.finishCap': 'Complete<br>Inspection',
+    'trial.stopInspection': 'Stop inspection',
+    'trial.stopLbl': 'STOP',
+    'trial.stopSub': 'Inspection',
     'trial.sun': 'Sun',
     'trial.sunTitle': 'Sun mode — high contrast toolbars',
+    'trial.videoNote': 'Video Note (15s)',
+    'trial.panorama': 'Panorama Photo',
+    'trial.videoTitle': 'Video note',
+    'trial.videoHint': 'Max 15s · location note only',
+    'trial.videoSaved': 'Video note saved',
+    'trial.videoUnsupported': 'Video recording not supported',
+    'trial.videoEmpty': 'Empty recording — try again',
+    'trial.videoProcessing': 'Saving video…',
+    'trial.panoSaved': 'Panorama saved',
+    'trial.panoStep': 'Panorama frame',
+    'trial.panoStart': 'Align with the line, tap shutter',
+    'trial.panoStartScan': 'Choose direction, tap shutter to scan',
+    'trial.panoKeepMoving': 'Keep moving…',
+    'trial.panoTooFast': 'Too fast',
+    'trial.panoTooSlow': 'Too slow',
+    'trial.panoMoveUp': 'Move up',
+    'trial.panoMoveDown': 'Move down',
+    'trial.panoReturnGuide': 'Return to guide',
+    'trial.panoFailed': 'Panorama failed. Please move slower.',
+    'trial.panoLoadingCv': 'Loading panorama engine…',
+    'trial.panoCvFailed': 'Panorama engine unavailable',
+    'trial.panoScanLeft': 'Turn phone slowly left (~15°)',
+    'trial.panoScanRight': 'Turn phone slowly right (~15°)',
+    'trial.panoScanFallback': 'Pan very slowly along the strip',
+    'trial.panoTooFew': 'Scan again — pan more slowly',
+    'trial.panoFrames': 'frames',
+    'trial.panoPanLeft': 'Slowly pan left along the line, capture again',
+    'trial.panoPanRight': 'Slowly pan right along the line, capture again',
+    'trial.panoStitch': 'Stitching…',
+    'trial.panoModeOn': 'Panorama mode — scan along the film strip',
+    'trial.gpsForVideo': 'GPS enabled for video note',
+    'trial.videoDur': 'Duration',
+    'type.field_video': 'Video note',
     'trial.locateCoach': 'Click <strong>this button on the right</strong> for live location',
+    'trial.locateCoachPanned': 'You panned the map — tap <strong>the button on the right</strong> to return to your location. GPS route recording continues.',
     'trial.locateBtn': 'Live location',
     'hub.openFailed': 'Could not open inspection. Unlock PIN if required, or start a new inspection.',
     'hub.noSavedInspection': 'No saved inspection found.',
     'hub.snapshotMissing': 'Inspection data is missing or locked.',
     'hub.saveFailed': 'Inspection could not be saved. Try again before closing the app.',
     'hub.startInspectionCta': 'Start New Inspection',
-    'hub.archiveLink': 'View All Journeys',
+    'hub.archiveLink': 'View All Projects',
     'hub.lastActivity': 'Last activity:',
-    'hub.recentKicker': 'Recent Journeys',
-    'hub.viewAllJourneys': 'View All Journeys',
-    'hub.recentEmpty': 'No other saved journeys',
-    'hub.colName': 'Journey',
+    'hub.recentKicker': 'Recent Projects',
+    'hub.viewAllProjects': 'View All Projects',
+    'hub.recentEmpty': 'No other saved projects',
+    'hub.colName': 'Project',
     'hub.colDistance': 'Distance',
     'hub.colPhotos': 'Photos',
     'hub.colDate': 'Date',
     'hub.datasetImport': 'Dataset Import',
     'hub.importFormats': 'PlanGML · GML · GeoTIFF · KML · KMZ · GeoJSON',
     'hub.importCtaFull': 'Import Dataset',
-    'hub.asideJourneys': 'Journeys',
+    'hub.asideProjects': 'Projects',
     'hub.asidePhotos': 'Photos',
     'hub.asideNotes': 'Notes',
     'hub.asideDistance': 'Distance',
@@ -1189,7 +1398,7 @@ const PA_I18N = {
     'gate.pinShort': 'PIN must be 4–12 characters',
     'gate.forgot': 'Forgot PIN?',
     'gate.setupRecoveryNote': 'A recovery code is shown once. Your field data is never deleted.',
-    'gate.recoverSub': 'Your journeys are preserved. Use your recovery code to set a new PIN.',
+    'gate.recoverSub': 'Your field projects are preserved. Use your recovery code to set a new PIN.',
     'gate.recoverUseCode': 'Reset PIN with recovery code',
     'gate.recoverCodeSub': 'Enter the recovery code you saved when creating your PIN.',
     'gate.recoveryCode': 'Recovery code',
@@ -1274,14 +1483,17 @@ const PA_I18N = {
     'import.err.noGeom': 'No displayable geometry found in file',
     'report.pdfReady': 'PDF report ready',
     'report.interactiveReady': 'Spatial playback ready',
-    'report.journeyBundleReady': 'Journey and PDF report saved',
-    'report.previewFirst': 'Preview, save, or share the journey',
+    'report.projectBundleReady': 'Project and PDF report saved',
+    'report.previewFirst': 'Preview, save, or share the report',
     'report.doc.titleSuffix': 'PlanAI Field Report',
     'report.doc.subtitle': 'Field Inspection Report',
-    'report.doc.projectDefault': 'Field Journey',
-    'report.doc.cover.project': 'Journey',
+    'report.doc.projectDefault': 'Field Project',
+    'report.doc.cover.project': 'Project',
     'report.doc.cover.date': 'Date',
     'report.doc.cover.time': 'Time',
+    'report.doc.cover.startTime': 'Start',
+    'report.doc.cover.endTime': 'End',
+    'report.doc.cover.location': 'Location',
     'report.doc.cover.user': 'User',
     'report.doc.cover.center': 'Center coordinate',
     'report.doc.cover.totalObjects': 'Total objects',
@@ -1292,15 +1504,15 @@ const PA_I18N = {
     'report.doc.context.temperature': 'Temperature',
     'report.doc.context.weather': 'Weather',
     'report.doc.context.coords': 'Coordinates',
-    'report.doc.summary.title': 'Journey Summary',
+    'report.doc.summary.title': 'Project Summary',
     'report.doc.summary.photos': 'Photos',
     'report.doc.summary.notes': 'Notes',
     'report.doc.summary.measured': 'Measured drawings',
     'report.doc.summary.imports': 'Imports',
     'report.doc.summary.totalLine': 'Total measure length',
     'report.doc.summary.totalArea': 'Total area',
-    'report.doc.projectInfo': 'Journey information',
-    'report.doc.projectId': 'Journey ID',
+    'report.doc.projectInfo': 'Project information',
+    'report.doc.projectId': 'Project ID',
     'report.doc.created': 'Created',
     'report.doc.updated': 'Last updated',
     'report.doc.map.title': 'Map View',
@@ -1316,6 +1528,12 @@ const PA_I18N = {
     'report.doc.measure.kindArea': 'Area',
     'report.doc.measure.empty': 'No measured drawings',
     'report.doc.photos.title': 'Photos',
+    'report.doc.videos.title': 'Video notes',
+    'report.doc.videos.videoNo': 'Video no',
+    'report.doc.videos.duration': 'Duration',
+    'report.doc.videos.empty': 'No video notes',
+    'report.doc.videos.interactiveHint': 'Full video plays in the interactive report',
+    'report.doc.map.routeCaption': 'Field project GPS route and capture points',
     'report.doc.photos.noImage': 'No image',
     'report.doc.photos.photoNo': 'Photo No',
     'report.doc.photos.coordinate': 'Coordinate',
@@ -1333,7 +1551,7 @@ const PA_I18N = {
     'report.doc.tech.template': 'Report template',
     'report.doc.tech.gpsInstant': 'GPS accuracy (instant)',
     'report.doc.tech.generated': 'Report generated',
-    'report.doc.progress.collect': 'Collecting journey data…',
+    'report.doc.progress.collect': 'Collecting field data…',
     'report.doc.progress.map': 'Capturing map snapshot…',
     'report.doc.progress.photos': 'Processing photos…',
     'report.doc.progress.notes': 'Processing notes…',
@@ -1345,7 +1563,7 @@ const PA_I18N = {
     'point.deleteConfirm': 'Delete point {n}?', 'point.deleted': 'Point deleted',
     'photo.deleteConfirm': 'Delete {name}?', 'photo.deleted': 'Photo deleted',
     'obj.deleteConfirm': 'Delete {name}?', 'obj.deleted': 'Item deleted',
-    'photo.desc': 'Description', 'photo.voice': '🎤 Voice note', 'photo.noVoice': 'No voice recording',
+    'photo.desc': 'Description', 'photo.noteLabel': 'Note', 'photo.voice': '🎤 Voice note', 'photo.noVoice': 'No voice recording',
     'photo.record': '🎤 Record', 'photo.play': '▶ Play', 'photo.delVoice': '🗑 Delete',
     'photo.centerMap': '🎯 Center', 'photo.save': '💾 Save', 'photo.delete': '🗑 Delete',
     'photo.micDenied': 'Microphone not allowed — try again',
@@ -1363,6 +1581,7 @@ const PA_I18N = {
     'gps.hint.deniedHelp': 'Location permission required. Browser lock → Site settings → Location → Allow.',
     'gps.hint.waiting': 'Waiting for GPS — try outdoors',
     'gps.hint.agpsWeak': 'Weak GPS — refining position (AGPS); try open sky',
+    'gps.hint.networkCoarse': 'Network location (cell/Wi‑Fi) — refining with GPS',
     'gps.hint.on': 'GPS on — locating', 'gps.hint.off': 'GPS stopped',
     'gps.hint.followOn': 'GPS and map follow enabled', 'gps.hint.noFix': 'No fix yet — wait',
     'gps.hint.openFirst': 'Turn on GPS first', 'gps.hint.centered': 'Centered on GPS',
@@ -1374,8 +1593,8 @@ const PA_I18N = {
     'draw.widthWithVal': 'Width · {n}px',
     'draw.sizeWithVal': 'Size · {n}px',
     'draw.opacityWithVal': 'Opacity · {n}%',
-    'project.untitled': 'Untitled journey',
-    'project.namePrefix': 'Field Journey',
+    'project.untitled': 'Untitled project',
+    'project.namePrefix': 'Field Project',
     'common.confirm': 'Confirm', 'common.cancel': 'Cancel',
     'ctx.pointLabel': 'Point #{n}',
     'photo.openCamera': '📷 Open camera', 'photo.fromGallery': '🖼 Choose from gallery', 'photo.cancelSheet': 'Cancel',
@@ -1393,8 +1612,8 @@ const PA_I18N = {
     'onboard.badge': 'Quick tour',
     'onboard.welcome.title': 'Welcome to PlanAI Field',
     'onboard.welcome.body': 'Learn the field workflow step by step. We will highlight each icon on screen.',
-    'onboard.s1.title': '1 · Create a journey',
-    'onboard.s1.body': 'Use Journeys at the bottom to create a new journey or open a recent one. All field data is saved to the journey.',
+    'onboard.s1.title': '1 · Create a project',
+    'onboard.s1.body': 'Use Field Projects to create a new project or open a recent one. All field data is saved to the project.',
     'onboard.s2.title': '2 · Import data',
     'onboard.s2.body': 'Import KML, KMZ, GML, GeoJSON, SHP, GeoTIFF or DXF via Import. Files shared from WhatsApp or Drive can be opened too.',
     'onboard.s3.title': '3 · Info tool',
@@ -1421,8 +1640,8 @@ const PA_I18N = {
     'onboard.s13.body': 'Manage notes, photos, GPS tracks and imports in the Layers section of the right panel.',
     'onboard.s14.title': '14 · Color & width',
     'onboard.s14.body': 'Set draw color and stroke width in the right panel. Select a line or polygon to edit it there too.',
-    'onboard.s15.title': '15 · Spatial Storytelling',
-    'onboard.s15.body': 'From Journeys, create a PDF field summary or spatial inspection playback — share via WhatsApp, Mail or Drive.',
+    'onboard.s15.title': '15 · Reports & playback',
+    'onboard.s15.body': 'From Field Projects, create a PDF field summary or spatial inspection playback — share via WhatsApp, Mail or Drive.',
     'offline.badge': 'Offline',
     'offline.tilesCached': 'Using cached map tiles',
     'onboard.start': 'Start tour',
@@ -1432,7 +1651,7 @@ const PA_I18N = {
     'onboard.done': 'Done',
     'onboard.stepOf': '{n} / {t}',
     'onboard.finished': 'Tour complete — happy mapping!',
-    'onboard.replay': 'Show quick tour again',
+    'onboard.showTutorial': 'Show quick tour again',
   },
 };
 const FIELD_HINT_KEYS = {
@@ -1474,8 +1693,8 @@ function resolveReportLang(data) {
   return lang === 'tr' ? 'tr' : 'en';
 }
 
-const PROJECT_UNTITLED_NAMES = new Set(['Adsız Gezi', 'Adsız Proje', 'Untitled journey', 'Untitled project', 'Untitled Project']);
-const PROJECT_NAME_PREFIX_RE = /^(?:Saha(?:\s+Yolculuğu)?|Gezi(?:ler)?|Proje(?:ler)?|Journey(?:s)?|Project|Field(?:\s+Journey)?)\s+(.+)$/i;
+const PROJECT_UNTITLED_NAMES = new Set(['Adsız Çalışma', 'Adsız Proje', 'Untitled project', 'Untitled Project']);
+const PROJECT_NAME_PREFIX_RE = /^(?:Saha(?:\s+Çalışması)?|Çalışma(?:lar)?|Proje(?:ler)?|Project(?:s)?|Field(?:\s+Project)?)\s+(.+)$/i;
 
 function formatProjectDefaultDate(d) {
   const date = d || new Date();
@@ -1635,12 +1854,10 @@ function applyFieldPanelsI18n() {
 }
 
 function applyTrialFinishI18n() {
-  const cap = document.querySelector('.trial-finish-cap[data-i18n-html]');
-  if (cap) cap.innerHTML = t('trial.finishCap');
-  const btn = document.getElementById('trial-finish-btn');
+  const btn = document.getElementById('trial-stop-inspection');
   if (btn) {
-    btn.title = t('trial.finish');
-    btn.setAttribute('aria-label', t('trial.finish'));
+    btn.title = t('trial.stopInspection');
+    btn.setAttribute('aria-label', t('trial.stopInspection'));
   }
 }
 
@@ -1700,7 +1917,7 @@ function applyFieldI18n() {
   buildLayerPanel();
   updateProjectTitleUi();
   refreshFieldDrawPanelLabels();
-  updateFieldJourneyHubI18n();
+  updateFieldStartHubI18n();
   applyTrialFinishI18n();
   if (_slopeState.stats) renderSlopeStatsPanel(_slopeState.stats);
   refreshSlopeLegends();
@@ -2827,11 +3044,7 @@ function boundsForGuidanceRoute() {
 function fitMapToGuidanceRoute() {
   const b = boundsForGuidanceRoute();
   if (!b.ok) return;
-  if (_gpsFollow) {
-    _gpsFollow = false;
-    document.getElementById('btn-gps-follow')?.classList.remove('active');
-    document.getElementById('btn-map-locate')?.classList.toggle('active', _fieldGpsOn && !!_fieldGpsFix);
-  }
+  if (_gpsFollow) pauseLiveMapFollow();
   fitMapToLatLonBounds(b);
   scheduleRender();
   showHint(t('guide.route'), 1800);
@@ -2906,9 +3119,9 @@ function guideFromFeaturePanel() {
   startGpsGuidanceFromObject(obj);
 }
 
-function guideToReplayPoint() {
-  if (!_gpsTrackReplay.pos) return;
-  startGpsGuidance(_gpsTrackReplay.pos.lat, _gpsTrackReplay.pos.lon, t('guide.replayPoint'));
+function guideToTrackPoint() {
+  if (!_gpsTrackScrub.pos) return;
+  startGpsGuidance(_gpsTrackScrub.pos.lat, _gpsTrackScrub.pos.lon, t('guide.trackPoint'));
 }
 
 function fieldMapRightClickAllowed() {
@@ -2941,11 +3154,11 @@ function showFieldMapContextMenu(clientX, clientY, wp) {
     cls: 'guide-primary',
     fn: () => startGpsGuidanceFromMapPoint(wp),
   });
-  if (_gpsTrackReplay.pos) {
+  if (_gpsTrackScrub.pos) {
     items.push({
-      label: t('guide.replayPoint'),
+      label: t('guide.trackPoint'),
       cls: 'guide-primary',
-      fn: () => guideToReplayPoint(),
+      fn: () => guideToTrackPoint(),
     });
   }
   if (_gpsGuidanceActive) {
@@ -3091,8 +3304,144 @@ function gpsClearFixFusion() {
   _gpsFixBuffer = [];
   _gpsDisplayAccuracySmooth = null;
   _gpsAgpsHintShown = false;
+  _gpsNetworkHintShown = false;
   clearTimeout(_gpsAgpsPollTimer);
   _gpsAgpsPollTimer = null;
+}
+
+function fieldGeoAvailable() {
+  return (typeof FieldGeolocation !== 'undefined' && FieldGeolocation.available())
+    || !!(navigator.geolocation);
+}
+
+function geoClearWatch(watchId) {
+  if (watchId == null) return;
+  if (typeof FieldGeolocation !== 'undefined') FieldGeolocation.clearWatch(watchId);
+  else if (navigator.geolocation) navigator.geolocation.clearWatch(watchId);
+}
+
+function geoWatchNetwork(success, error, opts) {
+  opts = opts || {};
+  if (typeof FieldGeolocation !== 'undefined' && FieldGeolocation.available()) {
+    return FieldGeolocation.watchNetworkPosition(success, error, opts);
+  }
+  return navigator.geolocation.watchPosition(success, error, {
+    enableHighAccuracy: false,
+    maximumAge: opts.maximumAge != null ? opts.maximumAge : 10000,
+    timeout: opts.timeout != null ? opts.timeout : 12000,
+  });
+}
+
+function geoWatchGps(success, error, opts) {
+  opts = opts || {};
+  if (typeof FieldGeolocation !== 'undefined' && FieldGeolocation.available()) {
+    return FieldGeolocation.watchGpsPosition(success, error, opts);
+  }
+  return navigator.geolocation.watchPosition(success, error, {
+    enableHighAccuracy: true,
+    maximumAge: opts.maximumAge != null ? opts.maximumAge : 2000,
+    timeout: opts.timeout != null ? opts.timeout : 30000,
+  });
+}
+
+function geoGetNetwork(success, error, opts) {
+  opts = opts || {};
+  if (typeof FieldGeolocation !== 'undefined' && FieldGeolocation.available()) {
+    FieldGeolocation.getNetworkPosition(success, error, opts);
+    return;
+  }
+  navigator.geolocation.getCurrentPosition(success, error, {
+    enableHighAccuracy: false,
+    maximumAge: opts.maximumAge != null ? opts.maximumAge : 15000,
+    timeout: opts.timeout != null ? opts.timeout : 10000,
+  });
+}
+
+function geoGetGps(success, error, opts) {
+  opts = opts || {};
+  if (typeof FieldGeolocation !== 'undefined' && FieldGeolocation.available()) {
+    FieldGeolocation.getGpsPosition(success, error, opts);
+    return;
+  }
+  navigator.geolocation.getCurrentPosition(success, error, {
+    enableHighAccuracy: true,
+    maximumAge: opts.maximumAge != null ? opts.maximumAge : 0,
+    timeout: opts.timeout != null ? opts.timeout : 35000,
+  });
+}
+
+function gpsHasGpsLock() {
+  return _gpsFixSource === 'gps' && !!_fieldGpsFix
+    && (_fieldGpsFix.accuracy || 999) <= GPS_AGPS_WEAK_THRESHOLD_M;
+}
+
+function gpsClearNetworkWatch() {
+  if (_gpsWatchIdNetwork == null || !fieldGeoAvailable()) return;
+  geoClearWatch(_gpsWatchIdNetwork);
+  _gpsWatchIdNetwork = null;
+  gpsDbgLog('GPS', 'network watch cleared');
+}
+
+function gpsStartNetworkWatch() {
+  if (!_fieldGpsOn || !fieldGeoAvailable() || gpsHasGpsLock()) return;
+  gpsClearNetworkWatch();
+  const optsLo = { maximumAge: 10000, timeout: 12000 };
+  _gpsWatchIdNetwork = geoWatchNetwork(onGpsNetworkWatch, () => {}, optsLo);
+  gpsDbgLog('GPS', 'network watch start', optsLo);
+}
+
+function gpsRequestNetworkFix() {
+  if (!_fieldGpsOn || !fieldGeoAvailable()) return;
+  geoGetNetwork(onGpsNetworkWatch, () => {}, { maximumAge: 15000, timeout: 10000 });
+}
+
+function onGpsNetworkWatch(pos) { onGpsPosition(pos, { highAccuracy: false }); }
+function onGpsGpsWatch(pos) { onGpsPosition(pos, { highAccuracy: true }); }
+
+function gpsRawFixFromPosition(pos, source) {
+  return {
+    lat: pos.coords.latitude,
+    lon: pos.coords.longitude,
+    accuracy: pos.coords.accuracy,
+    altitude: pos.coords.altitude,
+    heading: pos.coords.heading,
+    speed: pos.coords.speed,
+    ts: Date.now(),
+    source,
+  };
+}
+
+function applyNetworkCoarseFix(rawFix) {
+  const acc = rawFix.accuracy || 999;
+  _fieldGpsFix = { ...rawFix, source: 'network' };
+  _gpsFixSource = 'network';
+  setGpsStatus(gpsClassifyFixAccuracy(acc));
+  if (!_gpsNetworkHintShown) {
+    _gpsNetworkHintShown = true;
+    showHint(t('gps.hint.networkCoarse'), 4500);
+  }
+  if (!_fieldGpsDisplay) {
+    _fieldGpsDisplay = {
+      lat: rawFix.lat,
+      lon: rawFix.lon,
+      accuracy: gpsSmoothDisplayAccuracy(acc),
+      heading: rawFix.heading,
+      speed: rawFix.speed,
+      ts: rawFix.ts,
+      moveState: GPS_MOVE.LOW,
+    };
+    _gpsStationaryAnchor = { lat: rawFix.lat, lon: rawFix.lon };
+  } else {
+    _fieldGpsDisplay.lat = rawFix.lat;
+    _fieldGpsDisplay.lon = rawFix.lon;
+    _fieldGpsDisplay.accuracy = gpsSmoothDisplayAccuracy(acc);
+    _fieldGpsDisplay.ts = rawFix.ts;
+    _fieldGpsDisplay.moveState = GPS_MOVE.LOW;
+  }
+  ensureGpsMotionLoop();
+  updateGpsHud();
+  if (_pendingInitialLiveCenter && _gpsFollow) requestInitialLiveMapCenter();
+  scheduleRender();
 }
 
 function gpsPushFixBuffer(fix) {
@@ -3164,11 +3513,10 @@ function gpsScheduleAgpsRefresh(urgent) {
 }
 
 function gpsPollAgpsFix() {
-  if (!_fieldGpsOn || !navigator.geolocation) return;
+  if (!_fieldGpsOn || !fieldGeoAvailable()) return;
   const acc = _fieldGpsFix?.accuracy || 999;
   const urgent = acc > GPS_AGPS_WEAK_THRESHOLD_M || _gpsStatus === 'weak' || _gpsStatus === 'searching';
-  navigator.geolocation.getCurrentPosition(onGpsPosition, () => {}, {
-    enableHighAccuracy: true,
+  geoGetGps(onGpsGpsWatch, () => {}, {
     maximumAge: urgent ? 0 : 2500,
     timeout: urgent ? 28000 : 16000,
   });
@@ -3390,12 +3738,8 @@ function fieldDrawingSessionActive() {
 }
 
 function fieldSuspendGpsFollowForDrawing() {
-  if (_gpsFollow) {
-    _gpsFollow = false;
-    document.getElementById('btn-gps-follow')?.classList.remove('active');
-    document.getElementById('btn-map-locate')?.classList.remove('active');
-  }
-  _mapBrowseMode = true;
+  if (!_gpsFollow) return;
+  pauseLiveMapFollow();
 }
 
 function fieldResumeGpsFollowAfterDrawing() {
@@ -3409,23 +3753,28 @@ function fieldLiveLocationLocked() {
 function pauseLiveMapFollow() {
   _mapBrowseMode = true;
   _gpsFollow = false;
-  document.getElementById('btn-gps-follow')?.classList.remove('active');
-  document.getElementById('btn-map-locate')?.classList.remove('active');
+  if (_fieldGpsOn) ensureGpsMotionLoop();
+  syncMapLocateButtonUi();
 }
 
 function resumeLiveMapFollow() {
   _mapBrowseMode = false;
   if (!_fieldGpsOn) {
     startFieldGpsSession();
+    _gpsFollow = true;
+    _pendingInitialLiveCenter = true;
+    syncMapLocateButtonUi();
     return;
   }
   _gpsFollow = true;
-  document.getElementById('btn-gps-follow')?.classList.add('active');
-  document.getElementById('btn-map-locate')?.classList.add('active');
+  syncMapLocateButtonUi();
   const g = getGpsDisplayFix();
   if (g) {
     _gpsLastPanTs = 0;
     zoomMapToFieldLiveLocation(g.lat, g.lon);
+    _pendingInitialLiveCenter = false;
+  } else {
+    _pendingInitialLiveCenter = true;
   }
   updateGpsHud();
 }
@@ -3434,20 +3783,87 @@ function ensureFieldLiveLocationFollow() {
   if (!fieldLiveLocationLocked()) return;
   if (_mapBrowseMode || _gpsGuidanceActive) return;
   _gpsFollow = true;
-  document.getElementById('btn-gps-follow')?.classList.add('active');
-  document.getElementById('btn-map-locate')?.classList.add('active');
+  syncMapLocateButtonUi();
+}
+
+function syncMapLocateButtonUi() {
+  const btn = document.getElementById('btn-map-locate');
+  const live = isFieldLiveLocateActive();
+  if (btn) {
+    btn.classList.toggle('active', live);
+    btn.classList.toggle('live-follow', live);
+    btn.setAttribute('aria-pressed', live ? 'true' : 'false');
+  }
+  document.getElementById('btn-gps-follow')?.classList.toggle('active', live);
+  if (typeof window.syncFieldLocateCoachUi === 'function') window.syncFieldLocateCoachUi();
+}
+
+function isFieldLiveLocateActive() {
+  return !!(_gpsFollow && _fieldGpsOn
+    && _gpsStatus !== 'denied'
+    && _gpsStatus !== 'unavailable'
+    && _gpsStatus !== 'off');
+}
+
+function isFieldGpsSessionActive() {
+  return !!(_fieldGpsOn
+    && _gpsStatus !== 'denied'
+    && _gpsStatus !== 'unavailable'
+    && _gpsStatus !== 'off');
+}
+
+function isFieldGpsSessionBrowsing() {
+  return isFieldGpsSessionActive() && !!_mapBrowseMode && !_gpsFollow;
+}
+
+function isFieldTrialUiActive() {
+  return FIELD_MODE && document.body.classList.contains('field-trial-ui');
+}
+
+function shouldShowFieldLocateCoach() {
+  if (!isFieldTrialUiActive()) return false;
+  if (isFieldLiveLocateActive()) return false;
+  if (isFieldGpsSessionBrowsing()) return true;
+  if (_fieldGpsOn) return false;
+  return true;
+}
+window.isFieldLiveLocateActive = isFieldLiveLocateActive;
+window.isFieldGpsSessionActive = isFieldGpsSessionActive;
+window.isFieldGpsSessionBrowsing = isFieldGpsSessionBrowsing;
+window.shouldShowFieldLocateCoach = shouldShowFieldLocateCoach;
+
+function requestInitialLiveMapCenter() {
+  if (!_gpsFollow) {
+    _pendingInitialLiveCenter = false;
+    return;
+  }
+  const g = getGpsDisplayFix();
+  if (g) {
+    _mapBrowseMode = false;
+    _gpsLastPanTs = 0;
+    zoomMapToFieldLiveLocation(g.lat, g.lon);
+    _pendingInitialLiveCenter = false;
+    return;
+  }
+  _pendingInitialLiveCenter = true;
+}
+
+function expandGpsFieldHudForSession() {
+  const hud = document.getElementById('gps-hud');
+  if (!hud || hud.style.display === 'none') return;
+  hud.classList.remove('gps-hud-collapsed');
+  hud.classList.add('gps-hud-expanded');
+  _gpsHudExpanded = true;
+  const chip = document.getElementById('gps-hud-chip');
+  if (chip) chip.setAttribute('aria-expanded', 'true');
+  const tg = document.getElementById('gps-hud-chip-toggle');
+  if (tg) tg.textContent = '▼';
+  resetGpsHudInactivityTimer();
 }
 
 function disableGpsFollowFromPan() {
-  if (!_gpsFollow && _mapBrowseMode) return;
-  if (fieldLiveLocationLocked()) {
-    pauseLiveMapFollow();
-    return;
-  }
   if (!_gpsFollow) return;
-  _gpsFollow = false;
-  document.getElementById('btn-gps-follow')?.classList.remove('active');
-  document.getElementById('btn-map-locate')?.classList.toggle('active', _fieldGpsOn && !!_fieldGpsFix);
+  pauseLiveMapFollow();
 }
 
 function resetGpsMovementEngine() {
@@ -3459,6 +3875,7 @@ function resetGpsMovementEngine() {
   _gpsStateCandidateSince = 0;
   _gpsExitCandidateSince = 0;
   _gpsSpeedSamples = [];
+  _gpsFixSource = 'none';
   gpsClearFixFusion();
   gpsResetDerivedPath();
 }
@@ -3718,7 +4135,7 @@ function syncGpsTrackObject() {
 
 function beginGpsTrackRecording() {
   if (_gpsTrack.state !== 'idle') return false;
-  stopGpsTrackReplay();
+  stopGpsTrackScrub();
   _gpsTrack.state = 'recording';
   _gpsTrack.points = [];
   _gpsTrack.startTs = Date.now();
@@ -4100,7 +4517,9 @@ function updateGpsTestPanel() {
   }
   if (watch) {
     watch.textContent = 'status: ' + _gpsStatus +
-      ' · watch: ' + (_gpsWatchId != null ? 'on' : 'off') +
+      ' · gps: ' + (_gpsWatchId != null ? 'on' : 'off') +
+      ' · net: ' + (_gpsWatchIdNetwork != null ? 'on' : 'off') +
+      ' · src: ' + _gpsFixSource +
       ' · ticks: ' + _gpsPositionTick +
       ' · track: ' + _gpsTrack.state + ' (' + _gpsTrack.points.length + ')';
   }
@@ -4113,10 +4532,11 @@ function stopGpsWatchdog() {
 }
 
 function restartGpsWatchOnly() {
-  if (!_fieldGpsOn || !navigator.geolocation) return;
-  if (_gpsWatchId != null) navigator.geolocation.clearWatch(_gpsWatchId);
-  const optsHi = { enableHighAccuracy: true, maximumAge: 2000, timeout: 30000 };
-  _gpsWatchId = navigator.geolocation.watchPosition(onGpsPosition, onGpsWatchError, optsHi);
+  if (!_fieldGpsOn || !fieldGeoAvailable()) return;
+  if (_gpsWatchId != null) geoClearWatch(_gpsWatchId);
+  const optsHi = { maximumAge: 2000, timeout: 30000 };
+  _gpsWatchId = geoWatchGps(onGpsGpsWatch, onGpsWatchError, optsHi);
+  if (!gpsHasGpsLock()) gpsStartNetworkWatch();
   scheduleGpsFallbackFix();
   gpsDbgLog('GPS', 'watchPosition restarted');
 }
@@ -4190,9 +4610,9 @@ function updateGpsTrackHud() {
   updateGpsGuidanceHud();
   if (_gpsTrack.state === 'idle') {
     if (route) {
-      if (_gpsTrackReplay.pos) {
-        route.textContent = (PA_LANG === 'tr' ? 'Rota oynatılıyor' : 'Track replay') +
-          ' · ' + t('guide.replayPoint');
+      if (_gpsTrackScrub.pos) {
+        route.textContent = (PA_LANG === 'tr' ? 'Rota oynatılıyor' : 'Track playback') +
+          ' · ' + t('guide.trackPoint');
       } else route.textContent = '';
     }
     if (bPause) { bPause.disabled = true; bPause.textContent = '⏸'; bPause.classList.remove('active'); }
@@ -5700,7 +6120,7 @@ function addPlanRasterGeorefObject({ dataUrl, img, w, h, corners, fileName, boun
 async function importPlanRasterFile(file) {
   if (!file) return;
   if (typeof SpatialSecurity !== 'undefined') SpatialSecurity.assertImportFile(file);
-  if (!FIELD_PROJECT.id) { openProjectPanel(); showHint('Önce gezi oluşturun veya açın'); return; }
+  if (!FIELD_PROJECT.id) { openProjectPanel(); showHint('Önce saha çalışması oluşturun veya açın'); return; }
   const name = file.name || 'plan.tif';
   const ext = (name.split('.').pop() || '').toLowerCase();
   showHint('Plan raster analiz ediliyor…');
@@ -8493,7 +8913,7 @@ async function importFieldFile(file, opts) {
         const hasShp = entries.some(p => /\.shp$/i.test(p));
         if (hasShp) { await importShapefileZip(file); return; }
       }
-      showHint('ZIP: Shapefile (.shp) veya gezi ZIP kullanın');
+      showHint('ZIP: Shapefile (.shp) veya çalışma ZIP kullanın');
       return;
     }
     if (ext === 'geojson' || ext === 'json') {
@@ -8602,7 +9022,7 @@ function ensureFieldImportProject() {
       return true;
     }
     openProjectPanel();
-    showHint('Önce gezi oluşturun veya açın');
+    showHint('Önce saha çalışması oluşturun veya açın');
     return false;
   }
   return true;
@@ -8697,14 +9117,14 @@ async function routeSharedFieldFile(file) {
   if (!FIELD_PROJECT.id) {
     if (!bootstrapFieldProjectSync()) {
       openProjectPanel();
-      showHint('Önce gezi oluşturun veya açın — ardından dosyayı tekrar paylaşın: ' + name);
+      showHint('Önce saha çalışması oluşturun — ardından dosyayı tekrar paylaşın: ' + name);
       return;
     }
     ensureFieldProjectId().catch(() => {});
   }
   if (ext === 'zip' || name.endsWith('.planai.zip')) {
     await importProjectZipFile(file);
-    showHint('📥 Gezi ZIP içe aktarıldı: ' + name);
+    showHint('📥 Çalışma ZIP içe aktarıldı: ' + name);
     return;
   }
   if (ext === 'html' || ext === 'htm') {
@@ -8857,6 +9277,9 @@ function serializeProjectSnapshot() {
     return c;
   });
   if (!FIELD_PROJECT.createdAt) FIELD_PROJECT.createdAt = new Date().toISOString();
+  const stats = typeof FieldProjectStats !== 'undefined'
+    ? FieldProjectStats.fromObjects(S.objects, _fieldProjectReports)
+    : null;
   const photos = S.objects.filter(o => o.type === 'field_photo').map(p => ({
     id: p.photoId || p.id, photoNum: p.photoNum, lat: p.lat, lon: p.lon,
     timestamp: p.timestamp || p.createdAt, description: p.description || p.caption || '',
@@ -8868,11 +9291,14 @@ function serializeProjectSnapshot() {
     timestamp: n.timestamp || n.createdAt,
   }));
   return {
-    version: 2,
+    version: 3,
     id: FIELD_PROJECT.id,
     name: FIELD_PROJECT.name,
     createdAt: FIELD_PROJECT.createdAt,
     updatedAt: new Date().toISOString(),
+    archived: !!FIELD_PROJECT.archived,
+    metadata: { ...(FIELD_PROJECT.metadata || {}) },
+    stats,
     mapState: {
       center: { ...S.mapCenter },
       geoAnchor: { ...getGeoAnchor() },
@@ -8908,8 +9334,10 @@ function applyProjectSnapshot(snap) {
   if (!snap) return;
   finalizeFieldInspectionPanels();
   FIELD_PROJECT.id = snap.id;
-  FIELD_PROJECT.name = snap.name || 'Gezi';
+  FIELD_PROJECT.name = snap.name || t('project.untitled');
   FIELD_PROJECT.createdAt = snap.createdAt || snap.updatedAt || new Date().toISOString();
+  FIELD_PROJECT.metadata = snap.metadata || {};
+  FIELD_PROJECT.archived = !!(snap.archived || snap.metadata?.archived);
   const mapRef = snap.mapState || snap.map;
   S.geoAnchor = mapRef?.geoAnchor ? { ...mapRef.geoAnchor }
     : (mapRef?.center ? { ...mapRef.center } : (S.geoAnchor || S.mapCenter));
@@ -8934,6 +9362,7 @@ function applyProjectSnapshot(snap) {
       o._imgEl = img;
     }
     if (o.type === 'field_photo') normalizeFieldPhotoObject(o);
+    if (o.type === 'field_video') normalizeFieldVideoObject(o);
     if (o.type === 'field_note') normalizeFieldNoteObject(o);
     if (o.type === 'field_gps_track') normalizeFieldGpsTrackObject(o);
     return o;
@@ -9058,7 +9487,7 @@ async function ensureFieldProjectId() {
   bootstrapFieldProjectSync();
   try {
     await saveCurrentProject(true);
-    showHint('Gezi otomatik oluşturuldu: ' + FIELD_PROJECT.name);
+    showHint('Çalışma otomatik oluşturuldu: ' + FIELD_PROJECT.name);
   } catch (_) {}
   return true;
 }
@@ -9079,10 +9508,21 @@ async function saveCurrentProject(silent) {
   _projectSaving = true;
   setAutosaveIndicator('saving');
   try {
+    await syncProjectInspectionMetadata();
     await persistAllPlanRasterBlobs();
     const db = await openProjectDb();
     const snap = serializeProjectSnapshot();
-    const meta = { id: FIELD_PROJECT.id, name: FIELD_PROJECT.name, updatedAt: snap.updatedAt };
+    const stats = snap.stats || (typeof FieldProjectStats !== 'undefined'
+      ? FieldProjectStats.fromObjects(S.objects, _fieldProjectReports) : null);
+    const meta = {
+      id: FIELD_PROJECT.id,
+      name: FIELD_PROJECT.name,
+      createdAt: FIELD_PROJECT.createdAt,
+      updatedAt: snap.updatedAt,
+      archived: !!FIELD_PROJECT.archived,
+      metadata: FIELD_PROJECT.metadata || {},
+      stats,
+    };
     const snapRow = { id: FIELD_PROJECT.id, json: JSON.stringify(snap) };
     await idbPut(db, 'snapshots', snapRow);
     await idbPut(db, 'projects', meta);
@@ -9090,7 +9530,7 @@ async function saveCurrentProject(silent) {
     _projectDirty = false;
     const t = new Date().toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' });
     setAutosaveIndicator('saved', t);
-    if (!silent) showHint('Gezi kaydedildi');
+    if (!silent) showHint(t('project.saved') || 'Çalışma kaydedildi');
     return true;
   } catch (e) {
     console.error('[Project Save]', e);
@@ -9540,6 +9980,49 @@ async function warmViewportTilesFromDb() {
   } catch (_) {}
 }
 
+async function countMapTilesInDb() {
+  try {
+    const db = await openProjectDb();
+    const all = await idbGetAll(db, 'map_tiles');
+    return all?.length || 0;
+  } catch (_) {
+    return 0;
+  }
+}
+
+async function cacheVisibleMapTilesForOffline() {
+  ensureFieldBasemapOn();
+  if (!navigator.onLine) {
+    warmViewportTilesFromDb();
+    const n = await countMapTilesInDb();
+    showHint(t('settings.offlineCached').replace('{n}', String(n)), 5000);
+    return;
+  }
+  showHint(t('settings.offlineCaching'), 4000);
+  const urls = new Set(getVisibleMapTileUrls());
+  if (!urls.size) {
+    scheduleRender();
+    await new Promise(r => setTimeout(r, 400));
+    getVisibleMapTileUrls().forEach(u => urls.add(u));
+  }
+  let saved = 0;
+  for (const url of urls) {
+    try {
+      const loaded = await loadMapTileFromNetwork(url);
+      if (!loaded?.img) continue;
+      _tileCache[url] = loaded.img;
+      if (loaded.persist) {
+        await persistMapTile(url, loaded.img);
+        saved++;
+      }
+    } catch (_) {}
+  }
+  scheduleRender();
+  const n = await countMapTilesInDb();
+  showHint(t('settings.offlineCached').replace('{n}', String(n)), 6000);
+}
+window.cacheVisibleMapTilesForOffline = cacheVisibleMapTilesForOffline;
+
 function mapTileUseCrossOrigin() {
   if (location.protocol === 'file:') return false;
   if (!window.isSecureContext) return false;
@@ -9670,6 +10153,10 @@ function updateProjectTitleUi() {
 }
 
 function openProjectPanel() {
+  if (typeof FieldProjectHub !== 'undefined') {
+    FieldProjectHub.open();
+    return;
+  }
   const open = () => {
     document.getElementById('project-overlay').style.display = 'flex';
     hideNewProjectForm();
@@ -9679,7 +10166,8 @@ function openProjectPanel() {
   else open();
 }
 function closeProjectPanel() {
-  document.getElementById('project-overlay').style.display = 'none';
+  if (typeof FieldProjectHub !== 'undefined') FieldProjectHub.close();
+  else document.getElementById('project-overlay').style.display = 'none';
 }
 
 async function fetchProjectListSorted() {
@@ -9742,6 +10230,10 @@ function renderProjectListRows(container, projects, opts) {
 }
 
 async function refreshProjectRecentList() {
+  if (typeof FieldProjectHub !== 'undefined') {
+    await FieldProjectHub.refresh();
+    return;
+  }
   const el = document.getElementById('project-recent');
   if (!el) return;
   try {
@@ -9765,13 +10257,13 @@ function escapeHtml(s) {
 
 async function renameCurrentProject() {
   if (!FIELD_PROJECT.id) return;
-  const name = prompt('Gezi adı:', FIELD_PROJECT.name);
+  const name = prompt(t('project.newName') + ':', FIELD_PROJECT.name);
   if (!name || !name.trim()) return;
   FIELD_PROJECT.name = name.trim();
   updateProjectTitleUi();
   await saveCurrentProject(false);
   refreshProjectRecentList();
-  showHint('Gezi adı güncellendi');
+  showHint(t('phub.saved') || 'Çalışma adı güncellendi');
 }
 
 function showNewProjectForm() {
@@ -9782,7 +10274,7 @@ function showNewProjectForm() {
     createNewProject(defaultProjectName());
     return;
   }
-  if (btn) btn.style.display = 'none';
+  if (btn) btn.hidden = true;
   form.hidden = false;
   inp.value = defaultProjectName();
   setTimeout(() => { inp.focus(); inp.select(); }, 30);
@@ -9792,7 +10284,7 @@ function hideNewProjectForm() {
   const form = document.getElementById('project-new-form');
   const btn = document.getElementById('btn-project-new');
   if (form) form.hidden = true;
-  if (btn) btn.style.display = '';
+  if (btn) btn.hidden = false;
 }
 
 async function submitNewProject() {
@@ -9836,7 +10328,7 @@ function clearFieldInspectionWorkspaceState() {
 }
 
 function resetGpsTrackForFreshInspection() {
-  stopGpsTrackReplay();
+  stopGpsTrackScrub();
   _gpsTrack.state = 'idle';
   _gpsTrack.points = [];
   _gpsTrack.objId = null;
@@ -9858,6 +10350,7 @@ async function createNewProject(name) {
     FIELD_PROJECT.id = 'prj_' + Date.now();
     FIELD_PROJECT.name = projName;
     FIELD_PROJECT.createdAt = new Date().toISOString();
+    FIELD_PROJECT.archived = false;
     S.objects = [];
     S.history = [[]];
     S.histIdx = 0;
@@ -9868,8 +10361,22 @@ async function createNewProject(name) {
     _fieldProjectReports = [];
     clearFieldInspectionWorkspaceState();
     resetGpsTrackForFreshInspection();
+    if (typeof window.fieldTrialResetRecSession === 'function') window.fieldTrialResetRecSession();
     clearLocalSlopeAnalysis();
     closePlanOverlayPanel();
+    _fieldGpsFix = null;
+    _fieldGpsDisplay = null;
+    _gpsStationaryAnchor = null;
+    resetGpsHudSmoothing();
+    _projMetaGeocodeCache = { key: '', at: 0, text: '' };
+    const nowIso = new Date().toISOString();
+    FIELD_PROJECT.metadata = {
+      startTime: nowIso,
+      endTime: nowIso,
+      inspectionAt: nowIso,
+      location: inspectionMetaWaitingLabel(),
+    };
+    _inspectionMetaGpsPending = true;
     initLayers();
     buildLayerPanel();
     sanitizeFieldProjectLayers();
@@ -9881,20 +10388,23 @@ async function createNewProject(name) {
       showHint(t('hub.saveFailed'), 8000);
       scheduleProjectSaveDebounced();
     } else {
-      showHint((PA_LANG === 'tr' ? 'Gezi oluşturuldu: ' : 'Inspection created: ') + projectDisplayName(projName));
+      showHint((PA_LANG === 'tr' ? 'Çalışma oluşturuldu: ' : 'Project created: ') + projectDisplayName(projName));
     }
     _fieldHubProjects = await reloadFieldHubProjects();
-    refreshFieldJourneyHubUi();
+    refreshFieldStartHubUi();
     await refreshProjectRecentList();
     await updateFieldCtxProject();
     hideNewProjectForm();
     closeProjectPanel();
     scheduleRender();
     renderFieldProjectReportsList();
-    if (FIELD_MODE) await activateFieldLocationSession(true);
+    if (FIELD_MODE) {
+      await activateFieldLocationSession(false, { liveFollow: true, expandHud: true });
+      if (_fieldGpsOn) restartGpsWatchOnly();
+    }
   } catch (e) {
     console.error('[New Project]', e);
-    showHint('Gezi oluşturulamadı: ' + (e.message || e));
+    showHint('Çalışma oluşturulamadı: ' + (e.message || e));
   }
 }
 
@@ -9941,6 +10451,11 @@ async function openProjectById(id, opts = {}) {
     const meta = await idbGet(db, 'projects', id);
     finalizeFieldInspectionPanels();
     applyProjectSnapshot(JSON.parse(row.json));
+    if (meta) {
+      FIELD_PROJECT.metadata = meta.metadata || FIELD_PROJECT.metadata || {};
+      FIELD_PROJECT.archived = !!(meta.archived || FIELD_PROJECT.archived);
+      if (meta.name) FIELD_PROJECT.name = meta.name;
+    }
     _projectDirty = false;
     localStorage.setItem('planai_field_last_project', id);
     closeProjectPanel();
@@ -9952,8 +10467,9 @@ async function openProjectById(id, opts = {}) {
       ? new Date(meta.updatedAt).toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' })
       : '';
     setAutosaveIndicator('saved', savedAt);
-    if (!opts.quiet) showHint('Gezi açıldı');
-    if (!opts.keepHub) hideFieldJourneyHub();
+    if (!opts.quiet) showHint(t('phub.openProject') || 'Çalışma açıldı');
+    syncProjectInspectionMetadata().catch(() => {});
+    if (!opts.keepHub) hideFieldStartHub();
     scheduleRender();
     warmViewportTilesFromDb();
     return true;
@@ -9983,10 +10499,10 @@ async function deleteProject(id) {
       localStorage.removeItem('planai_field_last_project');
       S.objects = [];
       resetFieldWorkspaceShell();
-      showFieldJourneyHub();
+      showFieldStartHub();
     }
     _fieldHubProjects = await reloadFieldHubProjects();
-    refreshFieldJourneyHubUi();
+    refreshFieldStartHubUi();
     refreshProjectRecentList();
     updateFieldCtxProject();
     showHint(t('project.deleted'));
@@ -9995,12 +10511,18 @@ async function deleteProject(id) {
   }
 }
 
+window.exportProjectGeoJson = exportProjectGeoJson;
+window.exportProjectGpx = exportProjectGpx;
+window.exportProjectKmz = exportProjectKmz;
 window.openProjectPanel = openProjectPanel;
 window.closeProjectPanel = closeProjectPanel;
 window.showNewProjectForm = showNewProjectForm;
 window.hideNewProjectForm = hideNewProjectForm;
 window.submitNewProject = submitNewProject;
 window.createNewProject = createNewProject;
+window.syncProjectInspectionMetadata = syncProjectInspectionMetadata;
+window.isoToDatetimeLocalInput = isoToDatetimeLocalInput;
+window.datetimeLocalInputToIso = datetimeLocalInputToIso;
 
 async function snapshotRowExists(db, id) {
   const raw = await new Promise((res, rej) => {
@@ -10116,11 +10638,11 @@ function formatHubRelativeActivity(iso) {
 }
 
 function updateHubSummaryChips(totals) {
-  const j = document.getElementById('fjh-chip-journeys');
+  const j = document.getElementById('fjh-chip-projects');
   const p = document.getElementById('fjh-chip-photos');
   const n = document.getElementById('fjh-chip-notes');
   const d = document.getElementById('fjh-chip-distance');
-  if (j) j.textContent = String(totals.journeys || 0);
+  if (j) j.textContent = String(totals.projects || 0);
   if (p) p.textContent = String(totals.photos || 0);
   if (n) n.textContent = String(totals.notes || 0);
   if (d) d.textContent = formatHubDistanceKm(totals.distanceM || 0);
@@ -10131,22 +10653,22 @@ function scheduleHubLayoutRefresh() {
   if (_hubResizeTimer) clearTimeout(_hubResizeTimer);
   _hubResizeTimer = setTimeout(() => {
     _hubResizeTimer = null;
-    if (isFieldJourneyHubOpen()) refreshFieldJourneyHubUi();
+    if (isFieldStartHubOpen()) refreshFieldStartHubUi();
   }, 120);
 }
 
-function updateFieldJourneyHubI18n() {
-  document.querySelectorAll('#field-journey-hub-overlay [data-i18n], #field-security-settings-overlay [data-i18n]').forEach(el => {
+function updateFieldStartHubI18n() {
+  document.querySelectorAll('#field-start-hub-overlay [data-i18n], #field-security-settings-overlay [data-i18n]').forEach(el => {
     const key = el.getAttribute('data-i18n');
     if (key) el.textContent = t(key);
   });
   document.getElementById('btn-hub-lang-tr')?.classList.toggle('active', PA_LANG === 'tr');
   document.getElementById('btn-hub-lang-en')?.classList.toggle('active', PA_LANG === 'en');
-  refreshFieldJourneyHubUi();
+  refreshFieldStartHubUi();
   syncFieldSecuritySettingsUi();
 }
 
-async function refreshFieldJourneyHubUi() {
+async function refreshFieldStartHubUi() {
   const gen = ++_hubRefreshGen;
   const projects = _fieldHubProjects || [];
   const continueCard = document.getElementById('fjh-card-continue');
@@ -10161,7 +10683,7 @@ async function refreshFieldJourneyHubUi() {
   if (!projects.length) {
     if (continueCard) continueCard.hidden = true;
     if (newCard) newCard.classList.add('fjh-mission-new--solo');
-    updateHubSummaryChips({ journeys: 0, photos: 0, notes: 0, distanceM: 0 });
+    updateHubSummaryChips({ projects: 0, photos: 0, notes: 0, distanceM: 0 });
     return;
   }
 
@@ -10204,21 +10726,21 @@ async function refreshFieldJourneyHubUi() {
     continueActivity.textContent = formatHubRelativeActivity(latest?.updatedAt);
   }
   updateHubSummaryChips({
-    journeys: projects.length,
+    projects: projects.length,
     photos: totalPhotos,
     notes: totalNotes,
     distanceM: totalDistM,
   });
 }
-function showFieldJourneyHub() {
-  const overlay = document.getElementById('field-journey-hub-overlay');
+function showFieldStartHub() {
+  const overlay = document.getElementById('field-start-hub-overlay');
   if (!overlay) return;
   if (overlay.parentElement !== document.body) document.body.appendChild(overlay);
   if (typeof FieldAccessGate !== 'undefined') FieldAccessGate.hideOverlay();
-  updateFieldJourneyHubI18n();
+  updateFieldStartHubI18n();
   overlay.style.display = 'flex';
   overlay.setAttribute('aria-hidden', 'false');
-  document.body.classList.add('field-journey-hub-active');
+  document.body.classList.add('field-start-hub-active');
   if (!window._fjhResizeBound) {
     window._fjhResizeBound = true;
     window.addEventListener('resize', scheduleHubLayoutRefresh, { passive: true });
@@ -10226,25 +10748,25 @@ function showFieldJourneyHub() {
   }
 }
 
-function hideFieldJourneyHub() {
-  const overlay = document.getElementById('field-journey-hub-overlay');
+function hideFieldStartHub() {
+  const overlay = document.getElementById('field-start-hub-overlay');
   if (!overlay) return;
   overlay.style.display = 'none';
   overlay.setAttribute('aria-hidden', 'true');
-  document.body.classList.remove('field-journey-hub-active');
+  document.body.classList.remove('field-start-hub-active');
 }
 
-function isFieldJourneyHubOpen() {
-  return document.getElementById('field-journey-hub-overlay')?.style.display === 'flex';
+function isFieldStartHubOpen() {
+  return document.getElementById('field-start-hub-overlay')?.style.display === 'flex';
 }
 
 async function fieldHubEnterMapAfterAction() {
-  hideFieldJourneyHub();
+  hideFieldStartHub();
   scheduleEnsureFieldGpsSessionActive();
 }
 
 async function fieldHubActionNew() {
-  hideFieldJourneyHub();
+  hideFieldStartHub();
   await createNewProject(defaultProjectName());
   maybeStartFieldOnboarding();
 }
@@ -10259,22 +10781,23 @@ async function fieldHubActionContinue() {
     }
     const last = localStorage.getItem('planai_field_last_project');
     const targetId = (last && projects.some(p => p.id === last)) ? last : projects[0].id;
-    hideFieldJourneyHub();
+    hideFieldStartHub();
     const opened = await openProjectById(targetId);
     if (opened) {
       scheduleEnsureFieldGpsSessionActive();
+      maybeStartFieldOnboarding();
       return;
     }
-    showFieldJourneyHub();
+    showFieldStartHub();
     showHint(t('hub.openFailed'), 8000);
   } catch (e) {
     console.error('[Hub] continue', e);
-    showFieldJourneyHub();
+    showFieldStartHub();
     showHint(t('hub.openFailed') + ' ' + (e.message || ''), 8000);
   }
 }
 
-async function fieldHubOpenJourney(id) {
+async function fieldHubOpenProject(id) {
   if (!id) return;
   const opened = await openProjectById(id);
   if (opened) await fieldHubEnterMapAfterAction();
@@ -10284,9 +10807,18 @@ function fieldHubActionPrevious() {
   openProjectPanel();
 }
 
+function fieldHubActionDetails() {
+  const id = FIELD_PROJECT.id || localStorage.getItem('planai_field_last_project');
+  if (!id) {
+    openProjectPanel();
+    return;
+  }
+  if (typeof FieldProjectDetails !== 'undefined') FieldProjectDetails.open(id);
+}
+
 async function fieldHubActionImport() {
   const run = () => {
-    hideFieldJourneyHub();
+    hideFieldStartHub();
     showFieldImportSheet();
   };
   if (typeof FieldAccessGate !== 'undefined') {
@@ -10378,15 +10910,21 @@ async function fieldSecurityRegenRecovery() {
 
 window.fieldHubActionNew = fieldHubActionNew;
 window.fieldHubActionContinue = fieldHubActionContinue;
-window.fieldHubOpenJourney = fieldHubOpenJourney;
+window.fieldHubOpenProject = fieldHubOpenProject;
 window.scheduleProjectSave = scheduleProjectSave;
+window.ingestFieldVideo = ingestFieldVideo;
+window.getPhotoBlobRecord = getPhotoBlobRecord;
+window.markLastPhotoPanorama = markLastPhotoPanorama;
+window.isFieldGpsOn = () => _fieldGpsOn;
+window.openFieldPhotoDetail = openFieldPhotoDetail;
 window.flushProjectSave = flushProjectSave;
-window.showFieldJourneyHub = showFieldJourneyHub;
+window.showFieldStartHub = showFieldStartHub;
 window.reloadFieldHubProjects = reloadFieldHubProjects;
-window.refreshFieldJourneyHubUi = refreshFieldJourneyHubUi;
+window.refreshFieldStartHubUi = refreshFieldStartHubUi;
 window.stopFieldGpsSession = stopFieldGpsSession;
 window.getFieldGpsDisplayFix = getGpsDisplayFix;
 window.fieldHubActionPrevious = fieldHubActionPrevious;
+window.fieldHubActionDetails = fieldHubActionDetails;
 window.fieldHubActionImport = fieldHubActionImport;
 window.openFieldSecuritySettings = openFieldSecuritySettings;
 window.closeFieldSecuritySettings = closeFieldSecuritySettings;
@@ -10421,7 +10959,7 @@ async function createDefaultFieldProject() {
     FIELD_PROJECT.id = 'prj_' + Date.now();
     FIELD_PROJECT.name = defaultProjectName();
     FIELD_PROJECT.createdAt = new Date().toISOString();
-  } else if (!FIELD_PROJECT.name || FIELD_PROJECT.name === 'Adsız Gezi' || FIELD_PROJECT.name === 'Adsız Proje') {
+  } else if (!FIELD_PROJECT.name || FIELD_PROJECT.name === 'Adsız Çalışma' || FIELD_PROJECT.name === 'Adsız Proje') {
     FIELD_PROJECT.name = defaultProjectName();
   }
   finalizeFieldInspectionPanels();
@@ -10437,7 +10975,7 @@ async function createDefaultFieldProject() {
   await saveCurrentProject(true);
   await refreshProjectRecentList();
   await updateFieldCtxProject();
-  await activateFieldLocationSession(true);
+  await activateFieldLocationSession(false, { liveFollow: true, expandHud: true });
 }
 
 async function wipeFieldLocalWorkspace() {
@@ -10457,7 +10995,7 @@ async function wipeFieldLocalWorkspace() {
   }
   try { localStorage.removeItem('planai_field_last_project'); } catch (_) {}
   FIELD_PROJECT.id = null;
-  FIELD_PROJECT.name = typeof t === 'function' ? t('project.untitled') : 'Adsız Gezi';
+  FIELD_PROJECT.name = typeof t === 'function' ? t('project.untitled') : 'Adsız Çalışma';
   FIELD_PROJECT.createdAt = null;
   S.objects = [];
   S.history = [[]];
@@ -10477,11 +11015,11 @@ async function initProjectWorkspace() {
     resetFieldWorkspaceShell();
     await reloadFieldHubProjects();
     await refreshProjectRecentList();
-    await refreshFieldJourneyHubUi();
-    showFieldJourneyHub();
+    await refreshFieldStartHubUi();
+    showFieldStartHub();
   } catch (e) {
     console.warn('[Project] workspace init', e);
-    showFieldJourneyHub();
+    showFieldStartHub();
   }
 }
 
@@ -10506,18 +11044,44 @@ let _fieldExportReturnToSheet = false;
 let _fieldProjectReports = [];
 
 function safeProjectExportFilename(ext) {
-  const base = (FIELD_PROJECT.name || 'gezi').replace(/[^\w\-\.]+/g, '_').replace(/_+/g, '_');
+  const base = (FIELD_PROJECT.name || 'project').replace(/[^\w\-\.]+/g, '_').replace(/_+/g, '_');
   return base + ext;
 }
 
 function hideFieldExportSheet() {
+  const video = document.getElementById('fex-preview-video');
+  if (video) { try { video.pause(); } catch (_) {} }
   document.getElementById('field-export-sheet')?.classList.remove('open');
   document.getElementById('field-export-backdrop')?.classList.remove('open');
   document.body.classList.remove('field-export-open');
 }
 
+function clearFieldExportMediaPreview() {
+  const wrap = document.getElementById('fex-media-preview');
+  const video = document.getElementById('fex-preview-video');
+  if (video) {
+    try { video.pause(); } catch (_) {}
+    video.removeAttribute('src');
+    try { video.load(); } catch (_) {}
+  }
+  if (wrap) wrap.hidden = true;
+}
+
+function setupFieldExportMediaPreview(p) {
+  clearFieldExportMediaPreview();
+  const wrap = document.getElementById('fex-media-preview');
+  const video = document.getElementById('fex-preview-video');
+  if (!wrap || !video || !p) return;
+  const isVideo = p.kind === 'video'
+    || (p.mimeType && String(p.mimeType).indexOf('video') >= 0);
+  if (!isVideo || !p.objectUrl) return;
+  video.src = p.objectUrl;
+  wrap.hidden = false;
+}
+
 function closeFieldExportSheet() {
   hideFieldExportSheet();
+  clearFieldExportMediaPreview();
   stopFieldExportPreviewWatch();
   if (_fieldExportPending?.objectUrl) {
     try { URL.revokeObjectURL(_fieldExportPending.objectUrl); } catch (_) {}
@@ -10561,10 +11125,14 @@ function showFieldExportSheet() {
   const prevBtn = document.getElementById('fex-btn-preview');
   if (titleEl) {
     titleEl.textContent = p.kind === 'interactive' ? t('report.interactiveReady')
+      : p.kind === 'video' ? t('report.videoReady')
       : p.kind === 'pdf' ? t('report.pdfReady') : t('export.sheetTitle');
   }
   if (fnameEl) fnameEl.textContent = p.filename || '';
-  if (prevBtn) prevBtn.style.display = (p.previewHtml || p.pdfBlob || (p.blob && p.kind === 'pdf')) ? 'block' : 'none';
+  const canPreview = !!(p.previewHtml || p.pdfBlob || (p.blob && p.kind === 'pdf')
+    || (p.kind === 'video' && p.objectUrl));
+  if (prevBtn) prevBtn.style.display = canPreview ? 'block' : 'none';
+  setupFieldExportMediaPreview(p);
   document.getElementById('field-export-backdrop')?.classList.add('open');
   document.getElementById('field-export-sheet')?.classList.add('open');
   document.body.classList.add('field-export-open');
@@ -10665,7 +11233,7 @@ function prepareInteractiveHtmlForPreview(html) {
   return injectPreviewMapResizeBoot(html);
 }
 
-function nudgePreviewReplayMap(frame) {
+function nudgePreviewInspectionMap(frame) {
   if (!frame) return;
   try {
     const win = frame.contentWindow;
@@ -10719,7 +11287,7 @@ function mountInteractiveReportInViewerFrame(frame, html, blob) {
   openFieldReportViewerModal();
   const loadContent = () => {
     const onFrameLoad = () => {
-      nudgePreviewReplayMap(frame);
+      nudgePreviewInspectionMap(frame);
     };
     frame.addEventListener('load', onFrameLoad, { once: true });
     if (html && previewIframePrefersSrcdoc()) {
@@ -11106,6 +11674,13 @@ function fieldExportActionPreview() {
     });
     return;
   }
+  if (p.kind === 'video' && (p.blob || p.objectUrl)) {
+    openFieldReportViewerBlob(p.blob, p.filename || FIELD_PROJECT.name, p, 'video').catch((e) => {
+      console.warn('[Export preview video]', e);
+      done();
+    });
+    return;
+  }
   if (p.previewHtml && p.kind === 'interactive') {
     const blob = new Blob([p.previewHtml], { type: 'text/html;charset=utf-8' });
     openFieldReportViewerBlob(blob, p.filename || FIELD_PROJECT.name, p, 'interactive').catch((e) => {
@@ -11127,7 +11702,7 @@ function fieldExportActionPreview() {
 }
 
 async function exportProjectZip() {
-  if (!FIELD_PROJECT.id) { showHint('Önce gezi oluşturun'); return; }
+  if (!FIELD_PROJECT.id) { showHint(t('project.none')); return; }
   await saveCurrentProject(true);
   const zip = new JSZip();
   setReportProgress(0, 'ZIP ve rapor hazırlanıyor…');
@@ -11171,6 +11746,133 @@ async function exportProjectZip() {
   } finally {
     hideReportProgress();
   }
+}
+
+function fieldProjectToGeoJson(objects) {
+  const features = [];
+  const imports = importObjectsToGeoJson(objects || []);
+  features.push(...(imports.features || []));
+  (objects || []).forEach(o => {
+    if (o.visible === false) return;
+    if (o.type === 'field_photo' || o.type === 'field_video') {
+      if (o.lat == null || o.lon == null) return;
+      features.push({
+        type: 'Feature',
+        properties: {
+          type: o.type,
+          name: o.title || o.description || '',
+          photoNum: o.photoNum,
+          videoNum: o.videoNum,
+          timestamp: o.timestamp || o.createdAt,
+        },
+        geometry: { type: 'Point', coordinates: [o.lon, o.lat] },
+      });
+    } else if (o.type === 'field_note' && o.lat != null && o.lon != null) {
+      features.push({
+        type: 'Feature',
+        properties: { type: 'field_note', noteNum: o.noteNum, text: getNoteText(o) },
+        geometry: { type: 'Point', coordinates: [o.lon, o.lat] },
+      });
+    } else if (o.type === 'field_gps_track') {
+      const pts = (o.points || o.vertices || []).filter(p => p.lat != null && p.lon != null);
+      if (pts.length >= 2) {
+        features.push({
+          type: 'Feature',
+          properties: { type: 'field_gps_track', name: o.title || 'GPS' },
+          geometry: { type: 'LineString', coordinates: pts.map(p => [p.lon, p.lat]) },
+        });
+      }
+    }
+  });
+  return { type: 'FeatureCollection', features };
+}
+
+function buildGpxFromObjects(objects, name) {
+  const escXml = s => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  let trkpts = '';
+  (objects || []).filter(o => o.type === 'field_gps_track').forEach(t => {
+    (t.points || t.vertices || []).forEach(p => {
+      if (p.lat == null || p.lon == null) return;
+      const ts = p.ts || p.timestamp || p.time || '';
+      trkpts += '<trkpt lat="' + p.lat + '" lon="' + p.lon + '">' +
+        (ts ? '<time>' + escXml(new Date(ts).toISOString()) + '</time>' : '') +
+        '</trkpt>';
+    });
+  });
+  return '<?xml version="1.0" encoding="UTF-8"?>' +
+    '<gpx version="1.1" creator="PlanAI Field">' +
+    '<trk><name>' + escXml(name || 'GPS') + '</name><trkseg>' + trkpts + '</trkseg></trk></gpx>';
+}
+
+function buildKmlFromObjects(objects, name) {
+  const geo = fieldProjectToGeoJson(objects);
+  const placemarks = (geo.features || []).map(f => {
+    const g = f.geometry;
+    const props = f.properties || {};
+    const title = props.name || props.text || props.type || 'Feature';
+    if (g.type === 'Point') {
+      return '<Placemark><name>' + title + '</name><Point><coordinates>' +
+        g.coordinates[0] + ',' + g.coordinates[1] + ',0</coordinates></Point></Placemark>';
+    }
+    if (g.type === 'LineString') {
+      const coords = g.coordinates.map(c => c[0] + ',' + c[1] + ',0').join(' ');
+      return '<Placemark><name>' + title + '</name><LineString><coordinates>' + coords + '</coordinates></LineString></Placemark>';
+    }
+    if (g.type === 'Polygon' && g.coordinates?.[0]) {
+      const coords = g.coordinates[0].map(c => c[0] + ',' + c[1] + ',0').join(' ');
+      return '<Placemark><name>' + title + '</name><Polygon><outerBoundaryIs><LinearRing><coordinates>' +
+        coords + '</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark>';
+    }
+    return '';
+  }).join('');
+  return '<?xml version="1.0" encoding="UTF-8"?><kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>' +
+    (name || 'PlanAI Field') + '</name>' + placemarks + '</Document></kml>';
+}
+
+async function exportProjectGeoJson() {
+  if (!FIELD_PROJECT.id) { showHint(t('project.none')); return; }
+  await saveCurrentProject(true);
+  const geo = fieldProjectToGeoJson(S.objects);
+  const blob = new Blob([JSON.stringify(geo, null, 2)], { type: 'application/geo+json' });
+  await offerFieldExport({
+    blob,
+    filename: safeProjectExportFilename('.geojson'),
+    mimeType: 'application/geo+json',
+    kind: 'file',
+  });
+}
+
+async function exportProjectGpx() {
+  if (!FIELD_PROJECT.id) { showHint(t('project.none')); return; }
+  await saveCurrentProject(true);
+  const gpx = buildGpxFromObjects(S.objects, FIELD_PROJECT.name);
+  if (!gpx.includes('<trkpt')) {
+    showHint(PA_LANG === 'tr' ? 'GPS rotası yok' : 'No GPS track');
+    return;
+  }
+  const blob = new Blob([gpx], { type: 'application/gpx+xml' });
+  await offerFieldExport({
+    blob,
+    filename: safeProjectExportFilename('.gpx'),
+    mimeType: 'application/gpx+xml',
+    kind: 'file',
+  });
+}
+
+async function exportProjectKmz() {
+  if (!FIELD_PROJECT.id) { showHint(t('project.none')); return; }
+  if (typeof JSZip === 'undefined') { showHint('KMZ desteği yüklenemedi'); return; }
+  await saveCurrentProject(true);
+  const kml = buildKmlFromObjects(S.objects, FIELD_PROJECT.name);
+  const zip = new JSZip();
+  zip.file('doc.kml', kml);
+  const out = await zip.generateAsync({ type: 'blob' });
+  await offerFieldExport({
+    blob: out,
+    filename: safeProjectExportFilename('.kmz'),
+    mimeType: 'application/vnd.google-earth.kmz',
+    kind: 'file',
+  });
 }
 
 function importProjectZipClick() {
@@ -11243,7 +11945,7 @@ async function importProjectZipFile(file) {
   S.objects.filter(o => o.type === 'field_photo').forEach(normalizeFieldPhotoObject);
   preloadPhotoThumbs();
   await saveCurrentProject(false);
-  showHint('Gezi ZIP içe aktarıldı');
+  showHint('Çalışma ZIP içe aktarıldı');
 }
 
 // ═══ PLANAI FIELD — Raporlama modülü (MVP) ════════════════════
@@ -11272,6 +11974,21 @@ function formatReportDateTime(iso, lang) {
 
 function formatFieldLocalDateTime(iso) {
   return formatReportDateTime(iso, PA_LANG);
+}
+
+function isoToDatetimeLocalInput(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = n => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate())
+    + 'T' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
+
+function datetimeLocalInputToIso(val) {
+  if (!val) return '';
+  const d = new Date(val);
+  return Number.isNaN(d.getTime()) ? '' : d.toISOString();
 }
 
 function formatFieldLiveClock() {
@@ -11487,11 +12204,9 @@ async function captureMapSnapshotOnce(scaleFactor) {
 }
 
 async function captureMapSnapshot(scaleFactor) {
-  if (location.protocol === 'file:') {
-    return null;
-  }
   let blob = await captureMapSnapshotOnce(scaleFactor);
   if (blob) return blob;
+  if (location.protocol === 'file:') return null;
   const prevBm = S.basemap;
   if (prevBm && prevBm !== 'none') {
     S.basemap = 'none';
@@ -11658,20 +12373,227 @@ async function buildSatelliteBasemapDataUrl(bounds, w, h) {
   }
 }
 
-function buildReportMapFallbackDataUrl() {
+function collectReportMapFeatures() {
   const feats = [];
+  const trackVerts = [];
+  const pushTrack = (verts) => {
+    (verts || []).forEach(v => {
+      const lat = v?.lat;
+      const lon = v?.lon ?? v?.lng;
+      if (lat != null && lon != null && isFinite(lat) && isFinite(lon)) {
+        trackVerts.push({ lat, lon });
+      }
+    });
+  };
   S.objects.forEach(o => {
-    if (o.type === 'field_photo' || o.type === 'field_note') {
-      if (o.lat != null && o.lon != null) feats.push({ lat: o.lat, lon: o.lon, col: o.type === 'field_photo' ? '#e67e22' : '#1a73e8' });
+    if (o.type === 'field_photo' || o.type === 'field_note' || o.type === 'field_video') {
+      if (o.lat != null && o.lon != null) {
+        const col = o.type === 'field_photo' ? '#e67e22' : o.type === 'field_video' ? '#8e44ad' : '#1a73e8';
+        feats.push({ lat: o.lat, lon: o.lon, col });
+      }
     } else if (o.type === 'field_gps_track' && o.vertices?.length >= 2) {
-      o.vertices.forEach(v => feats.push({ lat: v.lat, lon: v.lon, col: '#1565c0', track: true }));
+      pushTrack(o.vertices);
     } else if (o.lat != null && o.lon != null) {
       feats.push({ lat: o.lat, lon: o.lon, col: '#546e7a' });
     }
   });
+  if (trackVerts.length < 2 && typeof _gpsTrack !== 'undefined' && _gpsTrack.points?.length >= 2) {
+    pushTrack(_gpsTrack.points);
+  }
+  if (!feats.length && trackVerts.length >= 2) {
+    trackVerts.forEach(v => feats.push({ lat: v.lat, lon: v.lon, col: '#1565c0', track: true }));
+  }
   if (!feats.length && S.mapCenter?.lat != null) {
     feats.push({ lat: S.mapCenter.lat, lon: S.mapCenter.lon, col: '#1a73e8' });
   }
+  return { feats, trackVerts };
+}
+
+function drawReportMapOverlays(ctx, bounds, w, h, feats, trackVerts) {
+  const proj = (lat, lon) => ({
+    x: ((lon - bounds.minLon) / (bounds.maxLon - bounds.minLon || 1)) * w,
+    y: ((bounds.maxLat - lat) / (bounds.maxLat - bounds.minLat || 1)) * h,
+  });
+  if (trackVerts.length >= 2) {
+    ctx.beginPath();
+    trackVerts.forEach((v, i) => {
+      const q = proj(v.lat, v.lon);
+      if (i === 0) ctx.moveTo(q.x, q.y);
+      else ctx.lineTo(q.x, q.y);
+    });
+    ctx.strokeStyle = 'rgba(21, 101, 192, 0.95)';
+    ctx.lineWidth = Math.max(3, w / 280);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.stroke();
+  }
+  feats.forEach(f => {
+    if (f.track) return;
+    const q = proj(f.lat, f.lon);
+    const r = Math.max(5, w / 140);
+    ctx.beginPath();
+    ctx.arc(q.x, q.y, r, 0, Math.PI * 2);
+    ctx.fillStyle = f.col || '#1a73e8';
+    ctx.fill();
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  });
+}
+
+function loadDataUrlImage(dataUrl) {
+  return new Promise(resolve => {
+    if (!dataUrl) return resolve(null);
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = dataUrl;
+  });
+}
+
+async function buildReportMapRasterDataUrl(bounds, lang) {
+  if (!bounds || bounds.minLat >= bounds.maxLat) return '';
+  const w = 1000;
+  const h = 700;
+  const { feats, trackVerts } = collectReportMapFeatures();
+  if (!feats.length && trackVerts.length < 2) return '';
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  let basemap = '';
+  try {
+    basemap = await buildSatelliteBasemapDataUrl(bounds, w, h);
+  } catch (e) {
+    console.warn('[Report map basemap]', e);
+  }
+  if (basemap) {
+    const bg = await loadDataUrlImage(basemap);
+    if (bg) ctx.drawImage(bg, 0, 0, w, h);
+    else {
+      ctx.fillStyle = '#e8eef4';
+      ctx.fillRect(0, 0, w, h);
+    }
+  } else {
+    ctx.fillStyle = '#e8eef4';
+    ctx.fillRect(0, 0, w, h);
+  }
+  drawReportMapOverlays(ctx, bounds, w, h, feats, trackVerts);
+  ctx.fillStyle = 'rgba(90, 106, 122, 0.9)';
+  ctx.font = '12px Inter, system-ui, sans-serif';
+  ctx.fillText(lang === 'tr' ? 'PlanAI Field — rota özeti' : 'PlanAI Field — route summary', 12, 20);
+  try {
+    return canvas.toDataURL('image/jpeg', 0.9);
+  } catch (e) {
+    console.warn('[Report map raster]', e);
+    return '';
+  }
+}
+
+function dataUrlToBlob(dataUrl) {
+  const m = String(dataUrl || '').match(/^data:([^;,]+)?(?:;charset=[^;]+)?(;base64)?,(.*)$/i);
+  if (!m) return new Blob([]);
+  const mime = m[1] || 'application/octet-stream';
+  if (!m[2]) return new Blob([decodeURIComponent(m[3])], { type: mime });
+  const bin = atob(m[3]);
+  const arr = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+  return new Blob([arr], { type: mime });
+}
+
+const REPORT_MAP_PLACEHOLDER = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+
+function stripReportMapDataFromHtml(html) {
+  return String(html || '').replace(
+    /(<img\b[^>]*\bclass="[^"]*\brpt-map\b[^"]*"[^>]*\bsrc=")data:image\/[^"]+(")/gi,
+    '$1' + REPORT_MAP_PLACEHOLDER + '$2',
+  );
+}
+
+async function compressReportMapDataUrl(dataUrl, maxW, quality) {
+  if (!dataUrl || !/^data:image\//i.test(dataUrl)) return dataUrl || '';
+  const img = await loadDataUrlImage(dataUrl);
+  if (!img?.naturalWidth) return dataUrl;
+  maxW = maxW || 880;
+  quality = quality ?? 0.82;
+  const scale = Math.min(1, maxW / img.naturalWidth);
+  const w = Math.max(1, Math.round(img.naturalWidth * scale));
+  const h = Math.max(1, Math.round(img.naturalHeight * scale));
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  c.getContext('2d').drawImage(img, 0, 0, w, h);
+  try {
+    return c.toDataURL('image/jpeg', quality);
+  } catch (e) {
+    console.warn('[Report map compress]', e);
+    return dataUrl;
+  }
+}
+
+async function mountReportPdfMapCanvas(root, mapDataUrl) {
+  if (!root || !mapDataUrl) return null;
+  let targets = [...(root.querySelectorAll?.('img.rpt-map[data-planai-report-map], canvas.rpt-map[data-planai-report-map]') || [])];
+  if (!targets.length) targets = [...(root.querySelectorAll?.('img.rpt-map') || [])];
+  if (!targets.length) return null;
+  const compact = await compressReportMapDataUrl(mapDataUrl, 880, 0.85);
+  const img = await loadDataUrlImage(compact);
+  if (!img?.naturalWidth) return null;
+  const w = 880;
+  const h = Math.max(1, Math.round(w * (img.naturalHeight / img.naturalWidth)));
+  let mounted = null;
+  targets.forEach(el => {
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    c.className = 'rpt-map';
+    c.setAttribute('data-planai-report-map', '1');
+    c.style.cssText = 'width:100%;max-width:100%;height:auto;display:block;min-height:80mm;border:1px solid #c5d0dc;border-radius:8px;background:#e8eef4;';
+    c.getContext('2d').drawImage(img, 0, 0, w, h);
+    el.replaceWith(c);
+    mounted = c;
+  });
+  return mounted;
+}
+
+function copyReportMapCanvasToClone(sourceRoot, clonedRoot) {
+  const src = sourceRoot?.querySelector?.('canvas.rpt-map[data-planai-report-map]');
+  const dst = clonedRoot?.querySelector?.('canvas.rpt-map[data-planai-report-map]');
+  if (!src?.width || !dst) return;
+  dst.width = src.width;
+  dst.height = src.height;
+  dst.className = src.className;
+  dst.setAttribute('data-planai-report-map', '1');
+  dst.style.cssText = src.style.cssText;
+  dst.getContext('2d').drawImage(src, 0, 0);
+}
+
+async function resolveReportMapDataUrl(mapPng, geoBounds) {
+  const lang = typeof PA_LANG !== 'undefined' ? PA_LANG : 'tr';
+  const bounds = geoBounds || computeReportGeoBounds([], [], { objects: S.objects }, S.mapCenter);
+  const raster = await buildReportMapRasterDataUrl(bounds, lang);
+  if (raster) return raster;
+  if (mapPng) {
+    const url = await blobToDataUrl(mapPng);
+    if (url && /^data:image\//i.test(url)) return url;
+  }
+  const svgUrl = buildReportMapFallbackDataUrl();
+  if (!svgUrl) return '';
+  const img = await loadDataUrlImage(svgUrl);
+  if (!img) return svgUrl;
+  const c = document.createElement('canvas');
+  c.width = 960;
+  c.height = 540;
+  c.getContext('2d').drawImage(img, 0, 0);
+  try {
+    return c.toDataURL('image/jpeg', 0.9);
+  } catch (_) {
+    return svgUrl;
+  }
+}
+
+function buildReportMapFallbackDataUrl() {
+  const { feats, trackVerts } = collectReportMapFeatures();
   if (!feats.length) return '';
   let minLat = 90, maxLat = -90, minLon = 180, maxLon = -180;
   feats.forEach(f => {
@@ -11686,8 +12608,16 @@ function buildReportMapFallbackDataUrl() {
     y: ((maxLat - lat) / (maxLat - minLat || 1)) * 540,
   });
   let body = '<rect width="960" height="540" fill="#e8eef4"/>';
-  body += '<text x="12" y="22" font-size="12" fill="#5a6a7a">PlanAI Field — vektör özet (uydu katmanı dışa aktarılamadı)</text>';
+  body += '<text x="12" y="22" font-size="12" fill="#5a6a7a">PlanAI Field — rota özeti</text>';
+  if (trackVerts.length >= 2) {
+    const pts = trackVerts.map(v => {
+      const q = proj(v.lat, v.lon);
+      return q.x.toFixed(1) + ',' + q.y.toFixed(1);
+    }).join(' ');
+    body += '<polyline points="' + pts + '" fill="none" stroke="#1565c0" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" opacity="0.9"/>';
+  }
   feats.forEach(f => {
+    if (f.track) return;
     const q = proj(f.lat, f.lon);
     body += '<circle cx="' + q.x.toFixed(1) + '" cy="' + q.y.toFixed(1) + '" r="7" fill="' + f.col + '" stroke="#fff" stroke-width="2"/>';
   });
@@ -11695,7 +12625,7 @@ function buildReportMapFallbackDataUrl() {
   return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
 }
 
-/** Offline-safe basemap for exported replay when satellite tiles unavailable. */
+/** Offline-safe basemap for exported inspection playback when satellite tiles unavailable. */
 function buildReportBoundsFallbackDataUrl(bounds, events, lang) {
   const tr = lang === 'tr';
   const feats = [];
@@ -11788,6 +12718,11 @@ async function persistProjectReportBundle(report, opts) {
     await idbPut(db, 'blobs', { key: reportArtifactBlobKey(rptId, 'pdf'), data: report.pdfBlob });
     meta.kinds.push('pdf');
   }
+  if (report.videoBlob) {
+    await idbPut(db, 'blobs', { key: reportArtifactBlobKey(rptId, 'video'), data: report.videoBlob });
+    meta.kinds.push('video');
+    meta.videoName = report.videoFilename || safeProjectExportFilename(report.videoExt || '.mp4');
+  }
   if (report.mapPng) {
     await idbPut(db, 'blobs', { key: reportArtifactBlobKey(rptId, 'map'), data: report.mapPng });
   }
@@ -11819,6 +12754,7 @@ function reportMetaById(rptId) {
 function reportFilenameForKind(meta, kind) {
   if (!meta) return 'report';
   if (kind === 'pdf') return meta.pdfName || safeProjectExportFilename('.pdf');
+  if (kind === 'video') return meta.videoName || safeProjectExportFilename('.mp4');
   if (kind === 'interactive') return meta.interactiveName || safeProjectExportFilename('_interaktif.html');
   return meta.htmlName || safeProjectExportFilename('.html');
 }
@@ -11917,6 +12853,7 @@ async function openFieldReportViewerBlob(blob, title, pendingShare, viewKind) {
   const titleEl = document.getElementById('frv-title');
   if (titleEl) {
     const fallback = viewKind === 'interactive' ? t('report.playbackViewerTitle')
+      : viewKind === 'video' ? t('report.video')
       : viewKind === 'pdf' ? t('report.pdf')
       : t('report.viewerTitle');
     titleEl.textContent = title || fallback;
@@ -11925,6 +12862,24 @@ async function openFieldReportViewerBlob(blob, title, pendingShare, viewKind) {
   const embed = document.getElementById('field-report-viewer-embed');
   const pdfPane = document.getElementById('field-report-viewer-pdf');
   const isPdf = viewKind === 'pdf' || (blob.type && blob.type.indexOf('pdf') >= 0);
+  const isVideo = viewKind === 'video' || (blob.type && String(blob.type).indexOf('video') >= 0);
+  if (isVideo) {
+    if (frame) { frame.removeAttribute('src'); frame.style.display = 'none'; }
+    if (embed) { embed.removeAttribute('src'); embed.style.display = 'none'; }
+    const pane = pdfPane || document.getElementById('field-report-viewer-pdf');
+    const url = URL.createObjectURL(blob);
+    _fieldReportViewerUrl = url;
+    if (pane) {
+      pane.style.display = 'block';
+      pane.classList.add('open');
+      pane.innerHTML = '<video controls playsinline webkit-playsinline style="width:100%;max-height:78vh;background:#000;border-radius:8px" src="' + url + '"></video>';
+    }
+    document.getElementById('field-report-viewer-backdrop')?.classList.add('open');
+    document.getElementById('field-report-viewer')?.classList.add('open');
+    document.body.classList.add('field-report-viewer-open');
+    fieldUiRaise('field-report-viewer', { modal: true });
+    return;
+  }
   if (isPdf) {
     if (frame) { frame.removeAttribute('src'); frame.style.display = 'none'; }
     if (embed) { embed.removeAttribute('src'); embed.style.display = 'none'; }
@@ -12012,6 +12967,12 @@ async function openSavedProjectReport(rptId, kind) {
     }, kind === 'interactive' ? 'interactive' : 'html');
     return;
   }
+  if (kind === 'video') {
+    await openFieldReportViewerBlob(blob, fname, {
+      blob, filename: fname, mimeType: blob.type || 'video/mp4', kind: 'video',
+    }, 'video');
+    return;
+  }
   await openFieldReportViewerBlob(blob, fname, { blob, filename: fname, mimeType: blob.type || 'application/octet-stream', kind: 'file' });
   };
   if (typeof FieldAccessGate !== 'undefined') await FieldAccessGate.requireAccess(open);
@@ -12033,17 +12994,17 @@ async function shareSavedProjectReport(rptId, kind) {
   await offerFieldExport({
     blob,
     filename,
-    mimeType: blob.type || (kind === 'pdf' ? 'application/pdf' : 'text/html'),
+    mimeType: blob.type || (kind === 'pdf' ? 'application/pdf' : kind === 'video' ? 'video/mp4' : 'text/html'),
     previewHtml,
     pdfBlob: kind === 'pdf' ? blob : null,
-    kind: kind === 'pdf' ? 'pdf' : (kind === 'interactive' ? 'interactive' : 'file'),
+    kind: kind === 'pdf' ? 'pdf' : (kind === 'interactive' ? 'interactive' : kind === 'video' ? 'video' : 'file'),
   });
 }
 
 async function deleteProjectReport(rptId) {
   if (!FIELD_PROJECT.id || !rptId) return;
   const db = await openProjectDb();
-  const kinds = ['pdf', 'html', 'interactive', 'map'];
+  const kinds = ['pdf', 'html', 'interactive', 'video', 'map'];
   for (const k of kinds) {
     try { await idbDelete(db, 'blobs', reportArtifactBlobKey(rptId, k)); } catch (_) {}
   }
@@ -12130,6 +13091,7 @@ function renderFieldProjectReportsList() {
     const kinds = meta.kinds || [];
     if (kinds.includes('pdf')) card.appendChild(buildFieldReportRow(meta.id, 'pdf', '📄', t('report.pdf')));
     if (kinds.includes('interactive')) card.appendChild(buildFieldReportRow(meta.id, 'interactive', '🎬', t('report.interactiveShort')));
+    if (kinds.includes('video')) card.appendChild(buildFieldReportRow(meta.id, 'video', '🎥', t('report.videoShort')));
     if (kinds.includes('html') && !kinds.includes('pdf')) {
       card.appendChild(buildFieldReportRow(meta.id, 'html', '📄', t('report.html')));
     }
@@ -12142,6 +13104,9 @@ window.shareSavedProjectReport = shareSavedProjectReport;
 window.closeFieldReportViewer = closeFieldReportViewer;
 window.shareFieldReportViewer = shareFieldReportViewer;
 window.toggleFieldProjectReportsPanel = toggleFieldProjectReportsPanel;
+window.toggleFieldPastProjectsMenu = toggleFieldPastProjectsMenu;
+window.toggleFieldPastTripsMenu = toggleFieldPastProjectsMenu;
+window.closeFieldPastTripsMenu = closeFieldPastTripsMenu;
 window.deleteProjectReport = deleteProjectReport;
 
 async function collectReportPhotos() {
@@ -12163,6 +13128,10 @@ async function collectReportPhotos() {
       caption: ph.description || ph.caption || ph.title || '',
       imageDataUrl: dataUrl,
       hasVoice: !!ph.hasVoice,
+      isPanorama: !!ph.isPanorama,
+      panoHeading: ph.panoHeading ?? ph.heading ?? null,
+      width: ph.width || null,
+      height: ph.height || null,
       voiceDuration: ph.voiceDuration || 0,
       audioDataUrl: '',
     };
@@ -12175,6 +13144,40 @@ async function collectReportPhotos() {
       }
     }
     out.push(row);
+  }
+  return out;
+}
+
+async function collectReportVideos() {
+  const list = S.objects.filter(o => o.type === 'field_video' && o.visible !== false);
+  const out = [];
+  for (const vid of list) {
+    normalizeFieldVideoObject(vid);
+    let thumbBlob = (await getPhotoBlobRecord(vid.videoId, 'thumb'))?.data;
+    if (thumbBlob) thumbBlob = await resizeImageBlob(thumbBlob, 480);
+    const thumbDataUrl = thumbBlob ? await blobToDataUrl(thumbBlob) : '';
+    let videoDataUrl = '';
+    try {
+      const vrow = await getPhotoBlobRecord(vid.videoId, 'video');
+      if (vrow?.data && vrow.data.size < 12 * 1024 * 1024) {
+        videoDataUrl = await blobToDataUrl(vrow.data);
+      }
+    } catch (e) {
+      console.warn('[Report video]', vid.videoId, e);
+    }
+    out.push({
+      id: vid.videoId || vid.id,
+      videoNum: vid.videoNum,
+      lat: vid.lat,
+      lon: vid.lon,
+      timestamp: vid.timestamp || vid.createdAt,
+      duration: vid.duration || 0,
+      title: vid.title || vid.description || '',
+      description: vid.description || vid.title || '',
+      isVideoNote: vid.isVideoNote !== false,
+      thumbDataUrl,
+      videoDataUrl,
+    });
   }
   return out;
 }
@@ -12199,10 +13202,14 @@ function collectFieldInspectionContext() {
     if (trialCtx) return trialCtx;
   }
   const en = PA_LANG === 'en';
+  const md = FIELD_PROJECT.metadata || {};
   const fix = _fieldGpsFix;
-  const lat = fix?.lat ?? S.mapCenter?.lat;
-  const lon = fix?.lon ?? S.mapCenter?.lon;
-  const d = new Date();
+  const lat = fix?.lat ?? md.centerLat ?? S.mapCenter?.lat;
+  const lon = fix?.lon ?? md.centerLon ?? S.mapCenter?.lon;
+  const startIso = md.startTime || md.inspectionAt;
+  const endIso = md.endTime || startIso;
+  const clockRef = endIso || startIso;
+  const d = clockRef ? new Date(clockRef) : new Date();
   let altitude = '—';
   if (fix?.altitude != null && !isNaN(fix.altitude)) altitude = Math.round(fix.altitude) + ' m';
   else {
@@ -12212,13 +13219,16 @@ function collectFieldInspectionContext() {
       if (m) altitude = m[1] + ' m';
     }
   }
+  const locText = md.location && !/GPS bekleniyor|Waiting for GPS/i.test(md.location) ? md.location : '';
   return {
     capturedAt: d.toISOString(),
     clock: d.toLocaleTimeString(en ? 'en-GB' : 'tr-TR', { hour: '2-digit', minute: '2-digit', hour12: false }),
+    startTime: startIso || null,
+    endTime: endIso || null,
     altitude,
     temperature: '—',
     weatherLabel: en ? 'Weather' : 'Hava',
-    locationLine1: lat != null && lon != null ? formatCoord(lat, lon) : '—',
+    locationLine1: locText || (lat != null && lon != null ? formatCoord(lat, lon) : '—'),
     locationLine2: '—',
     lat: lat ?? null,
     lon: lon ?? null,
@@ -12250,14 +13260,8 @@ function buildReportInspectionContextCoverRows(meta, lang) {
   if (!ctx) return '';
   const L = (key) => tLang(lang, key);
   const loc = [ctx.locationLine1, ctx.locationLine2].filter(v => v && v !== '—').join(' · ') || '—';
-  const temp = ctx.temperature && ctx.temperature !== '—'
-    ? ctx.temperature + (ctx.weatherLabel && !/^(Hava|Weather)$/i.test(ctx.weatherLabel) ? ' · ' + ctx.weatherLabel : '')
-    : (ctx.weatherLabel || '—');
   return `
-    <tr><td>${L('report.doc.context.altitude')}</td><td>${escapeHtml(ctx.altitude || '—')}</td></tr>
-    <tr><td>${L('report.doc.context.time')}</td><td>${escapeHtml(ctx.clock || '—')}</td></tr>
-    <tr><td>${L('report.doc.context.location')}</td><td>${escapeHtml(loc)}</td></tr>
-    <tr><td>${L('report.doc.context.temperature')}</td><td>${escapeHtml(temp)}</td></tr>`;
+    <tr><td>${L('report.doc.context.altitude')}</td><td>${escapeHtml(ctx.altitude || '—')}</td></tr>`;
 }
 
 function appendInspectionContextInsights(insights, ctx, tr) {
@@ -12276,14 +13280,19 @@ function appendInspectionContextInsights(insights, ctx, tr) {
 function buildInteractiveInspectionContextHtml(ctx, tr) {
   if (!ctx) return '';
   const loc = [ctx.locationLine1, ctx.locationLine2].filter(v => v && v !== '—').join(' · ') || '—';
-  const temp = ctx.temperature && ctx.temperature !== '—'
-    ? ctx.temperature + (ctx.weatherLabel && !/^(Hava|Weather)$/i.test(ctx.weatherLabel) ? ' · ' + ctx.weatherLabel : '')
-    : '—';
+  const fmt = (iso) => {
+    if (!iso) return '—';
+    try {
+      const d = new Date(iso);
+      return d.toLocaleDateString(tr ? 'tr-TR' : 'en-GB', { day: '2-digit', month: '2-digit', year: 'numeric' })
+        + ' ' + d.toLocaleTimeString(tr ? 'tr-TR' : 'en-GB', { hour: '2-digit', minute: '2-digit', hour12: false });
+    } catch (_) { return '—'; }
+  };
   const items = [
-    { label: tr ? 'Rakım' : 'Altitude', value: ctx.altitude || '—' },
-    { label: tr ? 'Saat' : 'Time', value: ctx.clock || '—' },
     { label: tr ? 'Konum' : 'Location', value: loc },
-    { label: tr ? 'Sıcaklık' : 'Temperature', value: temp },
+    { label: tr ? 'Başlangıç' : 'Start', value: fmt(ctx.startTime) },
+    { label: tr ? 'Bitiş' : 'End', value: fmt(ctx.endTime) },
+    { label: tr ? 'Rakım' : 'Altitude', value: ctx.altitude || '—' },
   ];
   return '<div class="ir-context">' + items.map(it =>
     '<span><i>' + escapeHtml(it.label) + '</i> <b>' + escapeHtml(it.value) + '</b></span>',
@@ -12291,8 +13300,44 @@ function buildInteractiveInspectionContextHtml(ctx, tr) {
 }
 
 async function generateProjectReport(onProgress) {
+  if (typeof ReportDataBuilder !== 'undefined') {
+    const data = await ReportDataBuilder.buildFromCurrentProject(onProgress);
+    const prog = (p, s) => { if (onProgress) onProgress(p, s); };
+    prog(75, t('report.doc.progress.page'));
+    const html = buildReportHTML(data);
+    prog(88, t('report.doc.progress.pdf'));
+    let pdfBlob = null;
+    try {
+      pdfBlob = await exportProjectPDF(html, { mapDataUrl: data.mapDataUrl });
+    } catch (e) {
+      console.warn('[Report PDF]', e);
+    }
+    prog(100, t('report.doc.progress.done'));
+    return {
+      html, pdfBlob,
+      mapPng: data.mapPng,
+      mapDataUrl: data.mapDataUrl,
+      interactiveBasemapUrl: data.interactiveBasemapUrl,
+      geoBounds: data.geoBounds,
+      brandLogoUrl: data.brandLogoUrl,
+      snap: data.snap,
+      project: data.project,
+      meta: data.meta,
+      photos: data.allPhotos || data.photos,
+      videos: data.videos,
+      videoNotes: data.videoNotes,
+      panoramas: data.panoramas,
+      voiceNotes: data.voiceNotes,
+      notes: data.notes,
+      measurements: data.measurements,
+      layers: data.layers,
+      areas: data.areas,
+      gpsTrack: data.gpsTrack,
+    };
+  }
   const prog = (p, s) => { if (onProgress) onProgress(p, s); };
   prog(5, t('report.doc.progress.collect'));
+  await syncProjectInspectionMetadata();
   await saveCurrentProject(true);
   const snap = serializeProjectSnapshot();
   const generatedAt = new Date().toISOString();
@@ -12300,23 +13345,24 @@ async function generateProjectReport(onProgress) {
   snap.measurements = measurements;
 
   prog(25, t('report.doc.progress.map'));
-  const mapPng = await captureMapSnapshot(2);
-  let mapDataUrl = mapPng ? await blobToDataUrl(mapPng) : '';
+  const mapPng = await captureRouteMapSnapshot(2);
+  const geoBoundsEarly = computeReportGeoBounds([], [], snap, S.mapCenter);
+  let mapDataUrl = await resolveReportMapDataUrl(mapPng, geoBoundsEarly);
   if (!mapDataUrl) {
-    mapDataUrl = buildReportMapFallbackDataUrl();
-    if (mapDataUrl && location.protocol === 'file:') {
-      console.info('[Report] file:// — using vector map fallback');
-    }
+    console.info('[Report] map raster unavailable');
   }
 
   prog(45, t('report.doc.progress.photos'));
   const photos = await collectReportPhotos();
 
+  prog(52, PA_LANG === 'tr' ? 'Video notlar…' : 'Video notes…');
+  const videos = await collectReportVideos();
+
   prog(60, t('report.doc.progress.notes'));
   const notes = await collectReportNotes();
 
   prog(68, PA_LANG === 'tr' ? 'Uydu altlığı hazırlanıyor…' : 'Satellite basemap…');
-  const geoBounds = computeReportGeoBounds(photos, notes, snap, S.mapCenter);
+  const geoBounds = geoBoundsEarly || computeReportGeoBounds(photos, notes, snap, S.mapCenter);
   let interactiveBasemapUrl = '';
   try {
     interactiveBasemapUrl = await buildSatelliteBasemapDataUrl(geoBounds);
@@ -12326,15 +13372,21 @@ async function generateProjectReport(onProgress) {
 
   const objectCounts = {
     total: S.objects.length,
-    photos: photos.length,
+    photos: photos.filter(p => !p.isPanorama).length,
+    videos: 0,
+    videoNotes: videos.length,
     notes: notes.length,
-    sketch: S.objects.filter(o => !o._import && o.type !== 'field_photo' && o.type !== 'field_note').length,
+    sketch: S.objects.filter(o => !o._import && o.type !== 'field_photo' && o.type !== 'field_note' && o.type !== 'field_video').length,
     imports: S.objects.filter(o => o._import).length,
   };
+
+  const inspectionAt = FIELD_PROJECT.metadata?.startTime
+    || deriveProjectInspectionDate(snap, photos, notes, videos);
 
   const reportMeta = {
     templateId: REPORT_TEMPLATE_ID,
     generatedAt,
+    inspectionAt,
     appVersion: PLANAI_FIELD_APP_VERSION,
     lang: PA_LANG,
     crs: 'WGS84 (EPSG:4326)',
@@ -12355,6 +13407,7 @@ async function generateProjectReport(onProgress) {
     meta: reportMeta,
     mapDataUrl,
     photos,
+    videos,
     notes,
     measurements,
     brandLogoUrl,
@@ -12363,7 +13416,7 @@ async function generateProjectReport(onProgress) {
   prog(88, t('report.doc.progress.pdf'));
   let pdfBlob = null;
   try {
-    pdfBlob = await exportProjectPDF(html);
+    pdfBlob = await exportProjectPDF(html, { mapDataUrl });
   } catch (e) {
     console.warn('[Report PDF]', e);
   }
@@ -12371,16 +13424,36 @@ async function generateProjectReport(onProgress) {
   prog(100, t('report.doc.progress.done'));
   return {
     html, pdfBlob, mapPng, mapDataUrl, interactiveBasemapUrl, geoBounds, brandLogoUrl,
-    snap, project: snap, meta: reportMeta, photos, notes, measurements,
+    snap, project: snap, meta: reportMeta, photos, videos, notes, measurements,
   };
 }
 
 function buildReportHTML(data) {
-  const { project, meta, mapDataUrl, photos, notes, measurements } = data;
+  const {
+    project, meta, mapDataUrl, photos, videos, videoNotes, panoramas, voiceNotes, notes, measurements,
+    layers, areas, gpsTrack,
+  } = data;
+  const allVideos = videos || [];
+  const allVideoNotes = videoNotes || allVideos;
+  const regularVideos = [];
+  const photoList = (photos || []).filter(p => !p.isPanorama);
+  const voiceList = voiceNotes || (photos || []).filter(p => p.hasVoice);
+  const layerList = layers || [];
+  const areaList = areas || (measurements?.items || []).filter(it => it.kind === 'polygon');
   const lang = resolveReportLang(data);
   const L = (key, vars) => tLang(lang, key, vars);
+  const rptPage = (title, body, show) => (show && body) ? `<section class="rpt-page"><h2>${title}</h2>${body}</section>` : '';
   const name = escapeHtml(project.name || L('report.doc.projectDefault'));
   const user = escapeHtml(meta.userName || '—');
+  const md = project.metadata || {};
+  const inspectionStartIso = md.startTime || meta.inspectionAt || project.createdAt || meta.generatedAt;
+  const inspectionEndIso = md.endTime || inspectionStartIso;
+  const inspectionStart = formatReportDateTime(inspectionStartIso, lang);
+  const inspectionEnd = formatReportDateTime(inspectionEndIso, lang);
+  const inspectionDate = inspectionStart.split(' ')[0] || inspectionStart;
+  const inspectionStartTime = inspectionStart.split(' ')[1] || '—';
+  const inspectionEndTime = inspectionEnd.split(' ')[1] || '—';
+  const locationLabel = escapeHtml(md.location || meta.inspectionContext?.locationLine1 || '—');
   const gen = formatReportDateTime(meta.generatedAt, lang);
   const created = formatReportDateTime(project.createdAt, lang);
   const center = formatCoord(meta.mapCenter?.lat, meta.mapCenter?.lon);
@@ -12396,7 +13469,7 @@ function buildReportHTML(data) {
     return `<tr><td>${escapeHtml(it.label)}</td><td>${L('report.doc.measure.kindArea')}</td><td>—</td><td>${formatAreaReport(it.areaM2)}</td><td>${formatLengthReport(it.perimeterM)}</td></tr>`;
   }).join('');
 
-  const photoBlocks = photos.map(ph => `
+  const photoBlocks = photoList.map(ph => `
     <article class="rpt-card">
       <div class="rpt-photo-grid">
         ${ph.imageDataUrl ? `<img src="${ph.imageDataUrl}" alt="Foto ${ph.photoNum}"/>` : `<div class="rpt-noimg">${L('report.doc.photos.noImage')}</div>`}
@@ -12410,7 +13483,63 @@ function buildReportHTML(data) {
       </div>
     </article>`).join('');
 
-  const noteBlocks = notes.map(n => `
+  const videoBlocks = regularVideos.map(v => `
+    <article class="rpt-card">
+      <div class="rpt-photo-grid">
+        ${v.thumbDataUrl ? `<img src="${v.thumbDataUrl}" alt="Video ${v.videoNum}"/>` : `<div class="rpt-noimg">🎬</div>`}
+        <dl>
+          <dt>${L('report.doc.videos.videoNo')}</dt><dd>V${v.videoNum || '—'}</dd>
+          <dt>${L('report.doc.photos.coordinate')}</dt><dd>${formatCoord(v.lat, v.lon)}</dd>
+          <dt>${L('report.doc.photos.dateTime')}</dt><dd>${formatReportDateTime(v.timestamp, lang)}</dd>
+          <dt>${L('report.doc.videos.duration')}</dt><dd>${v.duration ? Math.round(v.duration) + ' sn' : '—'}</dd>
+          <dt>${L('report.doc.photos.caption')}</dt><dd>${escapeHtml(v.title || v.description || '—')}</dd>
+        </dl>
+      </div>
+      <p class="rpt-meta">${L('report.doc.videos.interactiveHint')}</p>
+    </article>`).join('');
+
+  const videoNoteBlocks = allVideoNotes.map(v => `
+    <article class="rpt-card">
+      <div class="rpt-photo-grid">
+        ${v.thumbDataUrl ? `<img src="${v.thumbDataUrl}" alt="VN${v.videoNum}"/>` : `<div class="rpt-noimg">🎬</div>`}
+        <dl>
+          <dt>${L('report.doc.videos.videoNo')}</dt><dd>VN${v.videoNum || '—'}</dd>
+          <dt>${L('report.doc.photos.coordinate')}</dt><dd>${formatCoord(v.lat, v.lon)}</dd>
+          <dt>${L('report.doc.photos.dateTime')}</dt><dd>${formatReportDateTime(v.timestamp, lang)}</dd>
+          <dt>${L('report.doc.videos.duration')}</dt><dd>${v.duration ? Math.round(v.duration) + ' sn' : '—'}</dd>
+          <dt>${L('report.doc.photos.caption')}</dt><dd>${escapeHtml(v.description || v.title || '—')}</dd>
+        </dl>
+      </div>
+    </article>`).join('');
+
+  const voiceBlocks = voiceList.map(v => `
+    <article class="rpt-card">
+      <div class="rpt-photo-grid">
+        ${v.imageDataUrl ? `<img src="${v.imageDataUrl}" alt="Voice ${v.photoNum}"/>` : `<div class="rpt-noimg">🎤</div>`}
+        <dl>
+          <dt>${L('report.doc.photos.photoNo')}</dt><dd>F${v.photoNum || '—'}</dd>
+          <dt>${L('report.doc.photos.coordinate')}</dt><dd>${formatCoord(v.lat, v.lon)}</dd>
+          <dt>${L('report.doc.photos.dateTime')}</dt><dd>${formatReportDateTime(v.timestamp, lang)}</dd>
+          <dt>${L('report.doc.videos.duration')}</dt><dd>${v.voiceDuration ? Math.round(v.voiceDuration) + ' sn' : '—'}</dd>
+          <dt>${L('report.doc.photos.caption')}</dt><dd>${escapeHtml(v.caption || '—')}</dd>
+        </dl>
+      </div>
+    </article>`).join('');
+
+  const layerRows = layerList.map(l =>
+    `<tr><td>${escapeHtml(l.name)}</td><td>${l.count}</td><td>${l.import ? 'Import' : 'Sketch'}</td></tr>`,
+  ).join('');
+
+  const areaRows = areaList.map(it =>
+    `<tr><td>${escapeHtml(it.label)}</td><td>${formatAreaReport(it.areaM2)}</td><td>${formatLengthReport(it.perimeterM)}</td></tr>`,
+  ).join('');
+
+  const gpsPoints = gpsTrack?.path?.length || 0;
+  const gpsSectionBody = gpsPoints >= 2
+    ? `<p class="rpt-tech">${L('report.doc.gpsRoute.title')}: ${gpsPoints} ${lang === 'tr' ? 'nokta' : 'points'}</p>`
+    : '';
+
+  const noteBlocks = (notes || []).map(n => `
     <article class="rpt-card">
       <h4>${L('report.doc.notes.label')} #${n.noteNum || '—'}</h4>
       <p class="rpt-meta">${formatCoord(n.lat, n.lon)} · ${formatReportDateTime(n.timestamp, lang)}</p>
@@ -12445,7 +13574,9 @@ h3{font-size:14px;color:#2c3e50;margin:18px 0 8px;}
 .rpt-stat{background:#f4f6f9;border:1px solid #dde3ea;border-radius:8px;padding:12px;}
 .rpt-stat b{display:block;font-size:20px;color:#1a3358;}
 .rpt-stat span{font-size:11px;color:#6a7a8a;}
-.rpt-map{width:100%;border:1px solid #c5d0dc;border-radius:8px;display:block;max-height:240mm;object-fit:contain;background:#f0f3f7;}
+.rpt-map{width:100%;min-height:80mm;border:1px solid #c5d0dc;border-radius:8px;display:block;max-height:240mm;object-fit:contain;background:#e8eef4;}
+.rpt-page-map{page-break-inside:avoid;}
+canvas.rpt-map{object-fit:contain;}
 table.rpt-table{width:100%;border-collapse:collapse;font-size:12px;margin-top:8px;}
 table.rpt-table th,table.rpt-table td{border:1px solid #dde3ea;padding:8px;text-align:left;}
 table.rpt-table th{background:#eef2f7;color:#1a3358;}
@@ -12479,8 +13610,10 @@ ${secureMark}
   <p class="sub">${L('report.doc.subtitle')}</p>
   <table>
     <tr><td>${L('report.doc.cover.project')}</td><td>${name}</td></tr>
-    <tr><td>${L('report.doc.cover.date')}</td><td>${gen.split(' ')[0] || gen}</td></tr>
-    <tr><td>${L('report.doc.cover.time')}</td><td>${gen.split(' ')[1] || '—'}</td></tr>
+    <tr><td>${L('report.doc.cover.date')}</td><td>${inspectionDate}</td></tr>
+    <tr><td>${L('report.doc.cover.startTime')}</td><td>${inspectionStartTime}</td></tr>
+    <tr><td>${L('report.doc.cover.endTime')}</td><td>${inspectionEndTime}</td></tr>
+    <tr><td>${L('report.doc.cover.location')}</td><td>${locationLabel}</td></tr>
     <tr><td>${L('report.doc.cover.user')}</td><td>${user}</td></tr>
     <tr><td>${L('report.doc.cover.center')}</td><td>${center}</td></tr>
     ${contextCoverRows}
@@ -12493,10 +13626,11 @@ ${contextSection}
 <section class="rpt-page">
   <h2>${L('report.doc.summary.title')}</h2>
   <div class="rpt-summary">
-    <div class="rpt-stat"><b>${meta.objectCounts?.photos ?? 0}</b><span>${L('report.doc.summary.photos')}</span></div>
-    <div class="rpt-stat"><b>${meta.objectCounts?.notes ?? 0}</b><span>${L('report.doc.summary.notes')}</span></div>
+    <div class="rpt-stat"><b>${meta.objectCounts?.photos ?? photoList.length}</b><span>${L('report.doc.summary.photos')}</span></div>
+    <div class="rpt-stat"><b>${meta.objectCounts?.videoNotes ?? allVideoNotes.length}</b><span>${L('report.doc.videoNotes.title')}</span></div>
+    <div class="rpt-stat"><b>${meta.objectCounts?.voiceNotes ?? voiceList.length}</b><span>${L('report.doc.voiceNotes.title')}</span></div>
+    <div class="rpt-stat"><b>${meta.objectCounts?.notes ?? (notes || []).length}</b><span>${L('report.doc.summary.notes')}</span></div>
     <div class="rpt-stat"><b>${measurements.items?.length ?? 0}</b><span>${L('report.doc.summary.measured')}</span></div>
-    <div class="rpt-stat"><b>${meta.objectCounts?.imports ?? 0}</b><span>${L('report.doc.summary.imports')}</span></div>
     <div class="rpt-stat"><b>${formatLengthReport(totals.totalPolylineM)}</b><span>${L('report.doc.summary.totalLine')}</span></div>
     <div class="rpt-stat"><b>${formatAreaReport(totals.totalPolygonAreaM2)}</b><span>${L('report.doc.summary.totalArea')}</span></div>
   </div>
@@ -12504,30 +13638,40 @@ ${contextSection}
   <p class="rpt-tech">${L('report.doc.projectId')}: ${escapeHtml(project.id || '—')}<br/>${L('report.doc.created')}: ${created}<br/>${L('report.doc.updated')}: ${formatReportDateTime(project.updatedAt, lang)}</p>
 </section>
 
-<section class="rpt-page">
+<section class="rpt-page rpt-page-map">
   <h2>${L('report.doc.map.title')}</h2>
-  ${mapDataUrl ? `<img class="rpt-map" src="${mapDataUrl}" alt="${L('report.doc.map.title')}"/>` : `<p class="rpt-tech">${L('report.doc.map.unavailable')}</p>`}
-  <p class="rpt-meta">${L('report.doc.map.basemap')}: ${escapeHtml(S.basemap || '—')} · CRS: WGS84</p>
+  ${mapDataUrl
+    ? `<img class="rpt-map" data-planai-report-map="1" width="880" height="616" src="${REPORT_MAP_PLACEHOLDER}" alt="${escapeHtml(L('report.doc.map.title'))}"/>`
+    : `<p class="rpt-tech">${L('report.doc.map.unavailable')}</p>`}
+  <p class="rpt-meta">${L('report.doc.map.routeCaption')} · ${L('report.doc.map.basemap')}: ${escapeHtml(S.basemap || '—')} · CRS: WGS84</p>
 </section>
 
-<section class="rpt-page">
-  <h2>${L('report.doc.measure.title')}</h2>
-  <table class="rpt-table">
-    <thead><tr><th>${L('report.doc.measure.element')}</th><th>${L('report.doc.measure.type')}</th><th>${L('report.doc.measure.length')}</th><th>${L('report.doc.measure.area')}</th><th>${L('report.doc.measure.perimeter')}</th></tr></thead>
-    <tbody>${measureRows || `<tr><td colspan="5">${L('report.doc.measure.empty')}</td></tr>`}</tbody>
-  </table>
-</section>
+${rptPage(L('report.doc.gpsRoute.title'), gpsSectionBody, gpsPoints >= 2)}
+
+${rptPage(L('report.doc.measure.title'), `<table class="rpt-table"><thead><tr><th>${L('report.doc.measure.element')}</th><th>${L('report.doc.measure.type')}</th><th>${L('report.doc.measure.length')}</th><th>${L('report.doc.measure.area')}</th><th>${L('report.doc.measure.perimeter')}</th></tr></thead><tbody>${measureRows}</tbody></table>`, measureRows)}
+
+${rptPage(L('report.doc.areas.title'), `<table class="rpt-table"><thead><tr><th>${L('report.doc.measure.element')}</th><th>${L('report.doc.measure.area')}</th><th>${L('report.doc.measure.perimeter')}</th></tr></thead><tbody>${areaRows}</tbody></table>`, areaRows)}
 
 ${slopeSection}
 
+${rptPage(L('report.doc.photos.title'), photoBlocks, photoList.length)}
+
+${rptPage(L('report.doc.videoNotes.title'), videoNoteBlocks, allVideoNotes.length)}
+
+${rptPage(L('report.doc.voiceNotes.title'), voiceBlocks, voiceList.length)}
+
+${rptPage(L('report.doc.notes.title'), noteBlocks, (notes || []).length)}
+
+${rptPage(L('report.doc.layers.title'), `<table class="rpt-table"><thead><tr><th>${L('report.doc.measure.element')}</th><th>#</th><th>Type</th></tr></thead><tbody>${layerRows}</tbody></table>`, layerRows)}
+
 <section class="rpt-page">
-  <h2>${L('report.doc.photos.title')}</h2>
-  ${photoBlocks || `<p class="rpt-tech">${L('report.doc.photos.empty')}</p>`}
+  <h2>${L('report.doc.ai.title')}</h2>
+  <p class="rpt-text">${L('report.doc.ai.placeholder')}</p>
 </section>
 
 <section class="rpt-page">
-  <h2>${L('report.doc.notes.title')}</h2>
-  ${noteBlocks || `<p class="rpt-tech">${L('report.doc.notes.empty')}</p>`}
+  <h2>${L('report.doc.conclusion.title')}</h2>
+  <p class="rpt-text">${L('report.doc.conclusion.body')}</p>
 </section>
 
 <section class="rpt-page">
@@ -12547,8 +13691,31 @@ ${typeof PlanAIBranding !== 'undefined' ? PlanAIBranding.reportFooterHtml() : '<
 </div></body></html>`;
 }
 
-async function exportProjectPDF(htmlString) {
+async function waitReportImagesLoaded(root) {
+  const imgs = [...(root?.querySelectorAll('img[src]') || [])].filter(img => {
+    const src = img.getAttribute('src') || '';
+    return src && src !== REPORT_MAP_PLACEHOLDER;
+  });
+  await Promise.all(imgs.map(img => {
+    if (img.complete && img.naturalWidth > 0) {
+      return typeof img.decode === 'function' ? img.decode().catch(() => {}) : Promise.resolve();
+    }
+    return new Promise(resolve => {
+      const done = () => {
+        if (typeof img.decode === 'function') img.decode().then(resolve).catch(resolve);
+        else resolve();
+      };
+      img.addEventListener('load', done, { once: true });
+      img.addEventListener('error', done, { once: true });
+      setTimeout(done, 12000);
+    });
+  }));
+}
+
+async function exportProjectPDF(htmlString, opts) {
+  opts = opts || {};
   if (typeof html2pdf === 'undefined') throw new Error('html2pdf yüklenemedi');
+  htmlString = stripReportMapDataFromHtml(htmlString);
   if (typeof PlanAISecurity !== 'undefined') htmlString = PlanAISecurity.sanitizeExportHtml(htmlString);
   else if (typeof SpatialSecurity !== 'undefined') htmlString = SpatialSecurity.sanitizePdfHtml(htmlString);
   const wrap = document.createElement('div');
@@ -12561,11 +13728,24 @@ async function exportProjectPDF(htmlString) {
     throw new Error('Rapor HTML bulunamadı');
   }
   try {
+    await mountReportPdfMapCanvas(el, opts.mapDataUrl || '');
+    await waitReportImagesLoaded(el);
     const blob = await html2pdf().set({
       margin: [12, 12, 12, 12],
       filename: 'report.pdf',
       image: { type: 'jpeg', quality: 0.9 },
-      html2canvas: { scale: 2, useCORS: true, logging: false, letterRendering: true },
+      html2canvas: {
+        scale: 2,
+        useCORS: true,
+        allowTaint: true,
+        logging: false,
+        letterRendering: true,
+        imageTimeout: 15000,
+        onclone: (clonedDoc) => {
+          const clonedRoot = clonedDoc.querySelector('.planai-report-root');
+          if (clonedRoot) copyReportMapCanvasToClone(el, clonedRoot);
+        },
+      },
       jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' },
       pagebreak: { mode: ['css', 'legacy'], avoid: '.rpt-card' },
     }).from(el).outputPdf('blob');
@@ -12632,7 +13812,7 @@ function openReportPreview(html, pdfBlob, projectName, kind) {
 
 async function createProjectReport() {
   if (!FIELD_PROJECT.id) {
-    showHint('Önce gezi oluşturun veya açın');
+    showHint('Önce saha çalışması oluşturun veya açın');
     openProjectPanel();
     return;
   }
@@ -12708,14 +13888,22 @@ function extractGpsTrackFeat(project, data, tr) {
   return track;
 }
 
-function buildReplayPayloadFromReport(data) {
+function buildInspectionPlaybackPayload(data) {
   const project = data.project || data.snap;
-  const { meta, photos, notes } = data;
+  const { meta, notes } = data;
+  const allPhotos = data.allPhotos || data.photos || [];
+  const photoList = allPhotos.filter(p => !p.isPanorama);
+  const voiceNotes = data.voiceNotes || allPhotos.filter(p => p.hasVoice);
+  const allVideos = data.videos || data.videoNotes || [];
+  const videoNotes = allVideos;
+  const videos = [];
+  const layers = data.layers || [];
+  const measurements = data.measurements || meta?.measurements || {};
   const lang = resolveReportLang(data);
   const tr = lang === 'tr';
   const basemapUrl = data.interactiveBasemapUrl || data.mapDataUrl || '';
-  const bounds = data.geoBounds || computeReportGeoBounds(photos, notes, project, meta?.mapCenter);
-  const track = extractGpsTrackFeat(project, data, tr);
+  const bounds = data.geoBounds || computeReportGeoBounds(allPhotos, notes || [], project, meta?.mapCenter);
+  const track = data.gpsTrack || extractGpsTrackFeat(project, data, tr);
   const timeline = [];
 
   const noteSeverity = (text) => {
@@ -12725,7 +13913,7 @@ function buildReplayPayloadFromReport(data) {
     return 'info';
   };
 
-  notes.forEach(n => {
+  (notes || []).forEach(n => {
     timeline.push({
       id: n.id || ('n_' + n.noteNum),
       kind: 'note',
@@ -12737,21 +13925,48 @@ function buildReplayPayloadFromReport(data) {
       severity: noteSeverity(n.text),
     });
   });
-  photos.forEach(p => {
+  photoList.forEach(p => {
     const ev = {
       id: p.id || ('p_' + p.photoNum),
-      kind: p.hasVoice ? 'audio' : 'photo',
+      kind: 'photo',
       label: 'F' + (p.photoNum || ''),
       text: p.caption || '',
       ts: p.timestamp,
       lat: p.lat,
       lon: p.lon,
       imageDataUrl: p.imageDataUrl || '',
-      audioDataUrl: p.audioDataUrl || '',
-      hasVoice: !!p.hasVoice,
-      voiceDuration: p.voiceDuration || 0,
     };
     timeline.push(ev);
+  });
+  voiceNotes.forEach(p => {
+    if (!p.hasVoice && !p.audioDataUrl) return;
+    timeline.push({
+      id: (p.id || ('vn_' + p.photoNum)) + '_voice',
+      kind: 'audio',
+      label: (tr ? 'Ses ' : 'Voice ') + 'F' + (p.photoNum || ''),
+      text: p.caption || '',
+      ts: p.timestamp,
+      lat: p.lat,
+      lon: p.lon,
+      imageDataUrl: p.imageDataUrl || '',
+      audioDataUrl: p.audioDataUrl || '',
+      hasVoice: true,
+      voiceDuration: p.voiceDuration || 0,
+    });
+  });
+  videoNotes.forEach(v => {
+    timeline.push({
+      id: v.id || ('vn_' + v.videoNum),
+      kind: 'videoNote',
+      label: (tr ? 'Video not ' : 'Video note ') + (v.videoNum || ''),
+      text: v.description || v.title || '',
+      ts: v.timestamp,
+      lat: v.lat,
+      lon: v.lon,
+      thumbDataUrl: v.thumbDataUrl || '',
+      videoDataUrl: v.videoDataUrl || '',
+      duration: v.duration || 0,
+    });
   });
   timeline.sort((a, b) => String(a.ts || '').localeCompare(String(b.ts || '')));
 
@@ -12763,8 +13978,8 @@ function buildReplayPayloadFromReport(data) {
     events.push({
       id: 'evt_start',
       kind: 'start',
-      label: tr ? 'Yolculuk Başladı' : 'Journey Started',
-      text: tr ? 'Saha incelemesi başlangıcı' : 'Field inspection journey start',
+      label: tr ? 'İnceleme Başladı' : 'Inspection Started',
+      text: tr ? 'Saha incelemesi başlangıcı' : 'Field inspection start',
       ts: first.ts,
       lat: first.lat,
       lon: first.lon,
@@ -12775,8 +13990,8 @@ function buildReplayPayloadFromReport(data) {
     events.push({
       id: 'evt_end',
       kind: 'end',
-      label: tr ? 'Yolculuk Tamamlandı' : 'Journey Completed',
-      text: tr ? 'Yolculuk sonu' : 'Journey end',
+      label: tr ? 'İnceleme Tamamlandı' : 'Inspection Completed',
+      text: tr ? 'İnceleme sonu' : 'Inspection end',
       ts: last.ts,
       lat: last.lat,
       lon: last.lon,
@@ -12797,30 +14012,43 @@ function buildReplayPayloadFromReport(data) {
   let durationMin = t1 > t0 ? (t1 - t0) / 60000 : Math.max(12, timeline.length * 4);
   if (!Number.isFinite(durationMin) || durationMin < 1) durationMin = Math.max(12, timeline.length * 4);
 
-  const audioCount = photos.filter(p => p.hasVoice).length;
+  const audioCount = voiceNotes.length;
   const insights = [];
-  const warnNotes = notes.filter(n => noteSeverity(n.text) !== 'info');
+  const warnNotes = (notes || []).filter(n => noteSeverity(n.text) !== 'info');
   if (warnNotes.length) {
     insights.push(tr
       ? warnNotes.length + ' kritik saha gözlemi tespit edildi.'
       : warnNotes.length + ' critical field observations identified.');
   }
-  if (photos.length >= 2) {
+  if (photoList.length >= 2) {
     insights.push(tr
-      ? 'Yolculuk boyunca inceleme aktivitesi yoğunlaştı.'
-      : 'Inspection activity concentrated along the journey corridor.');
+      ? 'İnceleme boyunca saha aktivitesi yoğunlaştı.'
+      : 'Inspection activity concentrated along the project corridor.');
+  }
+  if (videoNotes.length) {
+    insights.push(tr
+      ? videoNotes.length + ' video not kaydı.'
+      : videoNotes.length + ' video note(s).');
   }
   insights.push(tr
-    ? 'Yolculuk süresi: ' + Math.round(durationMin) + ' dakika.'
-    : 'Journey duration: ' + Math.round(durationMin) + ' minutes.');
+    ? 'İnceleme süresi: ' + Math.round(durationMin) + ' dakika.'
+    : 'Inspection duration: ' + Math.round(durationMin) + ' minutes.');
 
-  const inspectionContext = meta?.inspectionContext || collectFieldInspectionContext();
+  const md = project?.metadata || {};
+  const inspectionContext = {
+    ...(meta?.inspectionContext || collectFieldInspectionContext()),
+    startTime: md.startTime || meta?.inspectionAt || null,
+    endTime: md.endTime || md.startTime || null,
+    locationLine1: md.location || meta?.inspectionContext?.locationLine1 || '—',
+  };
   appendInspectionContextInsights(insights, inspectionContext, tr);
 
   return {
     lang,
-    projectName: project?.name || (tr ? 'Saha Gezisi' : 'Field Journey'),
-    generatedAt: meta?.generatedAt || new Date().toISOString(),
+    projectName: project?.name || (tr ? 'Saha Çalışması' : 'Field Project'),
+    generatedAt: md.startTime || meta?.inspectionAt || meta?.generatedAt || new Date().toISOString(),
+    inspectionStartAt: md.startTime || meta?.inspectionAt || null,
+    inspectionEndAt: md.endTime || md.startTime || null,
     inspectorName: meta?.userName || '',
     basemapUrl,
     brandLogoUrl: data.brandLogoUrl || embeddedBrandLogoDataUrl() || '',
@@ -12830,14 +14058,30 @@ function buildReplayPayloadFromReport(data) {
     project: project ? { id: project.id, name: project.name, objects: project.objects || [] } : null,
     events,
     inspectionContext,
+    sections: {
+      photos: photoList,
+      videos: [],
+      videoNotes,
+      voiceNotes,
+      notes: notes || [],
+      measurements: measurements.items || [],
+      layers,
+      gpsTrack: track,
+    },
     stats: {
       routeKm,
       durationMin,
-      photoCount: photos.length,
-      noteCount: notes.length,
+      photoCount: photoList.length,
+      videoCount: 0,
+      videoNoteCount: videoNotes.length,
+      panoramaCount: 0,
+      voiceNoteCount: voiceNotes.length,
+      noteCount: (notes || []).length,
+      layerCount: layers.length,
+      measurementCount: (measurements.items || []).length,
       audioCount,
-      startTime: first?.ts,
-      endTime: last?.ts,
+      startTime: md.startTime || first?.ts,
+      endTime: md.endTime || last?.ts,
       gpsQuality: meta?.gpsAccuracy != null
         ? (meta.gpsAccuracy <= 6 ? (tr ? 'Yüksek hassasiyet' : 'High precision') : (tr ? 'Orta hassasiyet' : 'Medium precision'))
         : (tr ? '—' : '—'),
@@ -12853,20 +14097,24 @@ async function buildCinematicInteractiveReportHTML(data, opts) {
     return null;
   }
   if (typeof FieldReplayAssets === 'undefined' || !FieldReplayAssets?.js) {
-    console.warn('[CinematicReport] FieldReplayAssets not loaded — cinematic replay unavailable');
+    console.warn('[CinematicReport] FieldInspectionAssets not loaded — cinematic playback unavailable');
     return null;
   }
   try {
     if (!data.brandLogoUrl) data.brandLogoUrl = await loadBrandLogoDataUrl();
     if (!data.brandLogoUrl) data.brandLogoUrl = embeddedBrandLogoDataUrl();
-    if (Array.isArray(data.photos)) {
-      data.photos = await enrichPhotosWithAudio(data.photos);
-      const voiceMissing = data.photos.find(p => p.hasVoice && !p.audioDataUrl);
+    if (Array.isArray(data.allPhotos || data.photos)) {
+      const src = data.allPhotos || data.photos;
+      const enriched = await enrichPhotosWithAudio(src);
+      data.allPhotos = enriched;
+      data.photos = enriched.filter(p => !p.isPanorama);
+      data.voiceNotes = enriched.filter(p => p.hasVoice);
+      const voiceMissing = enriched.find(p => p.hasVoice && !p.audioDataUrl);
       if (voiceMissing && data.meta?.simulation) {
         voiceMissing.audioDataUrl = await synthesizeDemoVoiceDataUrl(voiceMissing.voiceDuration || 12);
       }
     }
-    const payload = buildReplayPayloadFromReport(data);
+    const payload = buildInspectionPlaybackPayload(data);
     if (!payload.brandLogoUrl) payload.brandLogoUrl = data.brandLogoUrl || embeddedBrandLogoDataUrl() || '';
     if (!payload.basemapUrl) {
       payload.basemapUrl = data.interactiveBasemapUrl || data.mapDataUrl || '';
@@ -12920,8 +14168,8 @@ function buildInteractiveFieldReportHTMLLegacy(data) {
   const lang = resolveReportLang(data);
   const tr = lang === 'tr';
   const basemapUrl = data.interactiveBasemapUrl || data.mapDataUrl || '';
-  if (!project) throw new Error(tr ? 'Gezi verisi bulunamadı' : 'Journey data not found');
-  const name = escapeHtml(project.name || (tr ? 'Saha Gezisi' : 'Field Journey'));
+  if (!project) throw new Error(tr ? 'Çalışma verisi bulunamadı' : 'Project data not found');
+  const name = escapeHtml(project.name || (tr ? 'Saha Çalışması' : 'Field Project'));
   const feats = [];
   notes.forEach(n => feats.push({ kind: 'note', id: n.id, label: (tr ? 'Not #' : 'Note #') + (n.noteNum || ''), lat: n.lat, lon: n.lon, text: n.text, ts: n.timestamp }));
   photos.forEach(p => feats.push({
@@ -12968,11 +14216,11 @@ function buildInteractiveFieldReportHTMLLegacy(data) {
     }
   });
   const listItems = feats.map((f, i) => {
-    const replay = f.kind === 'track'
-      ? '<span class="ir-replay" data-replay="' + i + '" title="Rota oynat">▶</span>' : '';
+    const playbackBtn = f.kind === 'track'
+      ? '<span class="ir-playback" data-playback="' + i + '" title="Rota oynat">▶</span>' : '';
     const voice = f.hasVoice ? ' <span class="ir-voice">🎤</span>' : '';
     const when = f.ts ? '<small class="ir-time">' + escapeHtml(formatReportDateTime(f.ts)) + '</small>' : '';
-    return '<button type="button" class="ir-item" data-idx="' + i + '">' + replay + escapeHtml(f.label) + voice + when +
+    return '<button type="button" class="ir-item" data-idx="' + i + '">' + playbackBtn + escapeHtml(f.label) + voice + when +
       (f.text ? '<small>' + escapeHtml(String(f.text).slice(0, 80)) + '</small>' : '') + '</button>';
   }).join('');
   const photoCards = photos.map(ph => {
@@ -12991,7 +14239,7 @@ function buildInteractiveFieldReportHTMLLegacy(data) {
     es ? es.readJsonScriptBootstrap('BOUNDS', 'planai-bounds') : 'const BOUNDS={minLat:' + minLat + ',maxLat:' + maxLat + ',minLon:' + minLon + ',maxLon:' + maxLon + '};',
     'const DET=document.getElementById("ir-detail");',
     'const SVG=document.querySelector("svg");',
-    'let replayRaf=null;',
+    'let playbackRaf=null;',
     'function proj(lat,lon){',
     '  const x=((lon-BOUNDS.minLon)/(BOUNDS.maxLon-BOUNDS.minLon))*1000;',
     '  const y=((BOUNDS.maxLat-lat)/(BOUNDS.maxLat-BOUNDS.minLat))*700;',
@@ -13005,13 +14253,13 @@ function buildInteractiveFieldReportHTMLLegacy(data) {
     '  document.querySelectorAll(\'svg [data-idx="\'+i+\'"]\').forEach(el=>el.classList.add("ir-highlight"));',
     '}',
     'function pathTs(ts){if(!ts)return 0;const n=Date.parse(ts);return Number.isFinite(n)?n:0;}',
-    'function stopReplay(){',
-    '  if(replayRaf)cancelAnimationFrame(replayRaf);',
-    '  replayRaf=null;',
-    '  const dot=document.getElementById("ir-replay-dot");',
+    'function stopPlayback(){',
+    '  if(playbackRaf)cancelAnimationFrame(playbackRaf);',
+    '  playbackRaf=null;',
+    '  const dot=document.getElementById("ir-playback-dot");',
     '  if(dot)dot.style.display="none";',
-    '  document.querySelectorAll(".ir-replay-active").forEach(el=>el.classList.remove("ir-replay-active"));',
-    '  document.querySelectorAll(".ir-replay-near").forEach(el=>el.classList.remove("ir-replay-near"));',
+    '  document.querySelectorAll(".ir-playback-active").forEach(el=>el.classList.remove("ir-playback-active"));',
+    '  document.querySelectorAll(".ir-playback-near").forEach(el=>el.classList.remove("ir-playback-near"));',
     '}',
     'function lerpAlongPath(path,t){',
     '  const pts=path.map(p=>proj(p.lat,p.lon));',
@@ -13029,24 +14277,24 @@ function buildInteractiveFieldReportHTMLLegacy(data) {
     '  }',
     '  return pts[pts.length-1];',
     '}',
-    'function syncReplayObs(pos){',
+    'function syncPlaybackObs(pos){',
     '  FEATS.forEach((f,j)=>{',
     '    if(f.kind==="track"||f.lat==null)return;',
     '    const q=proj(f.lat,f.lon);',
     '    const near=Math.hypot(q.x-pos.x,q.y-pos.y)<40;',
-    '    document.querySelector(\'.ir-item[data-idx="\'+j+\'"]\')?.classList.toggle("ir-replay-near",near);',
+    '    document.querySelector(\'.ir-item[data-idx="\'+j+\'"]\')?.classList.toggle("ir-playback-near",near);',
     '  });',
     '}',
-    'function startReplay(i){',
-    '  stopReplay();',
+    'function startPlayback(i){',
+    '  stopPlayback();',
     '  const f=FEATS[i];',
     '  if(!f||!f.path||f.path.length<2)return;',
     '  focusIdx(i);',
-    '  document.querySelectorAll(\'svg [data-idx="\'+i+\'"]\').forEach(el=>el.classList.add("ir-replay-active"));',
-    '  let dot=document.getElementById("ir-replay-dot");',
+    '  document.querySelectorAll(\'svg [data-idx="\'+i+\'"]\').forEach(el=>el.classList.add("ir-playback-active"));',
+    '  let dot=document.getElementById("ir-playback-dot");',
     '  if(!dot){',
     '    dot=document.createElementNS("http://www.w3.org/2000/svg","circle");',
-    '    dot.id="ir-replay-dot";dot.setAttribute("r","11");dot.setAttribute("fill","#27ae60");',
+    '    dot.id="ir-playback-dot";dot.setAttribute("r","11");dot.setAttribute("fill","#27ae60");',
     '    dot.setAttribute("stroke","#fff");dot.setAttribute("stroke-width","3");',
     '    SVG.appendChild(dot);',
     '  }',
@@ -13058,18 +14306,18 @@ function buildInteractiveFieldReportHTMLLegacy(data) {
     '    const u=Math.min(1,(now-tStart)/dur);',
     '    const p=lerpAlongPath(f.path,u);',
     '    dot.setAttribute("cx",p.x);dot.setAttribute("cy",p.y);',
-    '    syncReplayObs(p);',
+    '    syncPlaybackObs(p);',
     '    DET.textContent=f.label+" — "+Math.round(u*100)+"%";',
-    '    if(u<1)replayRaf=requestAnimationFrame(step);',
-    '    else replayRaf=null;',
+    '    if(u<1)playbackRaf=requestAnimationFrame(step);',
+    '    else playbackRaf=null;',
     '  }',
-    '  replayRaf=requestAnimationFrame(step);',
+    '  playbackRaf=requestAnimationFrame(step);',
     '}',
-    'document.querySelectorAll(".ir-item").forEach(b=>b.onclick=()=>{stopReplay();focusIdx(+b.dataset.idx);});',
-    'document.querySelectorAll("svg [data-idx]").forEach(el=>el.onclick=()=>{stopReplay();focusIdx(+el.dataset.idx);});',
-    'document.querySelectorAll(".ir-replay").forEach(b=>b.onclick=e=>{e.stopPropagation();startReplay(+b.dataset.replay);});',
+    'document.querySelectorAll(".ir-item").forEach(b=>b.onclick=()=>{stopPlayback();focusIdx(+b.dataset.idx);});',
+    'document.querySelectorAll("svg [data-idx]").forEach(el=>el.onclick=()=>{stopPlayback();focusIdx(+el.dataset.idx);});',
+    'document.querySelectorAll(".ir-playback").forEach(b=>b.onclick=e=>{e.stopPropagation();startPlayback(+b.dataset.playback);});',
     'const trackIdx=FEATS.findIndex(f=>f.kind==="track");',
-    'if(trackIdx>=0){setTimeout(()=>startReplay(trackIdx),1400);}',
+    'if(trackIdx>=0){setTimeout(()=>startPlayback(trackIdx),1400);}',
   ].join('\n');
   const scrOpen = '<scr' + 'ipt>';
   const scrClose = '</scr' + 'ipt>';
@@ -13095,25 +14343,25 @@ ${cspTag}
 .ir-card{border:1px solid #dde3ea;border-radius:8px;padding:10px;margin:10px;background:#fff}
 .ir-card img{max-width:100%;border-radius:6px}
 .ir-highlight{stroke:#ffcc00!important;stroke-width:6!important}
-.ir-replay{float:right;color:#1565c0;font-size:15px;padding:2px 6px;cursor:pointer}
-.ir-replay:hover{color:#0d47a1}
-.ir-replay-active{stroke:#27ae60!important;stroke-width:6!important;opacity:1!important}
-.ir-replay-near{background:#fff8e1!important;border-left:3px solid #f9a825}
+.ir-playback{float:right;color:#1565c0;font-size:15px;padding:2px 6px;cursor:pointer}
+.ir-playback:hover{color:#0d47a1}
+.ir-playback-active{stroke:#27ae60!important;stroke-width:6!important;opacity:1!important}
+.ir-playback-near{background:#fff8e1!important;border-left:3px solid #f9a825}
 .ir-voice{color:#6a1b9a;font-size:12px}
 .ir-time{display:block;color:#7a8a9a;font-size:10px;margin-top:2px}
-.ir-journey{padding:10px 14px;background:linear-gradient(135deg,#e8f0fe,#f3e8fd);border-bottom:1px solid #dde3ea;font-size:12px;line-height:1.5}
-.ir-journey b{color:#1a3358}
+.ir-project{padding:10px 14px;background:linear-gradient(135deg,#e8f0fe,#f3e8fd);border-bottom:1px solid #dde3ea;font-size:12px;line-height:1.5}
+.ir-project b{color:#1a3358}
 .ir-context{display:flex;flex-wrap:wrap;gap:8px 18px;padding:10px 16px;background:#0f1a28;border-bottom:2px solid #40c057;color:#e8eef4;font-size:12px;line-height:1.4}
 .ir-context span{display:inline-flex;gap:6px;align-items:baseline}
 .ir-context i{font-style:normal;color:#8a96a6;font-size:10px;font-weight:600;text-transform:uppercase;letter-spacing:.04em}
 .ir-context b{color:#40c057;font-weight:700}
 .ir-map{transition:opacity .35s ease}
 .ir-map.ir-map-focus{opacity:1}
-#ir-replay-dot{filter:drop-shadow(0 2px 5px rgba(0,0,0,.35))}
+#ir-playback-dot{filter:drop-shadow(0 2px 5px rgba(0,0,0,.35))}
 </style></head><body>
 <header class="ir-head"><h1>${name}</h1><span>${formatReportDateTime(meta.generatedAt)}</span></header>
 ${buildInteractiveInspectionContextHtml(meta.inspectionContext, tr)}
-<div class="ir-journey"><b>${tr ? 'Saha yolculuğu' : 'Field journey'}</b> — ${feats.filter(f=>f.kind==='track').length ? (tr ? 'Rota otomatik oynatılır' : 'Route auto-plays') : ''} · ${photos.length} ${tr ? 'foto' : 'photos'} · ${notes.length} ${tr ? 'not' : 'notes'}</div>
+<div class="ir-project"><b>${tr ? 'Saha çalışması' : 'Field project'}</b> — ${feats.filter(f=>f.kind==='track').length ? (tr ? 'Rota otomatik oynatılır' : 'Route auto-plays') : ''} · ${photos.length} ${tr ? 'foto' : 'photos'} · ${notes.length} ${tr ? 'not' : 'notes'}</div>
 <div class="ir-layout">
 <aside class="ir-side">
 <div class="ir-detail" id="ir-detail">${tr ? 'Öğeye tıklayın — haritada odaklanır' : 'Click an item to focus on map'}</div>
@@ -13131,7 +14379,7 @@ ${scrClose}</body></html>`;
 }
 
 async function createInteractiveFieldReport() {
-  if (!FIELD_PROJECT.id) { showHint(PA_LANG === 'tr' ? 'Önce gezi açın' : 'Open a journey first'); openProjectPanel(); return; }
+  if (!FIELD_PROJECT.id) { showHint(PA_LANG === 'tr' ? 'Önce çalışma açın' : 'Open a project first'); openProjectPanel(); return; }
   if (typeof FieldAccessGate !== 'undefined' && FieldAccessGate.hasPin() && !FieldAccessGate.isUnlocked()) {
     const unlocked = await FieldAccessGate.requireUnlock();
     if (!unlocked) {
@@ -13145,12 +14393,12 @@ async function createInteractiveFieldReport() {
     const report = await generateProjectReport((p, s) => setReportProgress(p, s));
     if (!report.pdfBlob && report.html) {
       setReportProgress(90, t('report.doc.progress.pdf'));
-      try { report.pdfBlob = await exportProjectPDF(report.html); } catch (e) { console.warn('[Journey PDF]', e); }
+      try { report.pdfBlob = await exportProjectPDF(report.html, { mapDataUrl: report.mapDataUrl }); } catch (e) { console.warn('[Project PDF]', e); }
     }
     setReportProgress(95, PA_LANG === 'tr' ? 'Mekansal tekrar hazırlanıyor…' : 'Preparing spatial playback…');
     const interactiveHtml = await buildInteractiveFieldReportHTML(report);
     await persistProjectReportBundle(report, { interactiveHtml });
-    showHint(report.pdfBlob ? t('report.journeyBundleReady') : t('report.savedToProject'));
+    showHint(report.pdfBlob ? t('report.projectBundleReady') : t('report.savedToProject'));
     await offerFieldExport({
       blob: new Blob([interactiveHtml], { type: 'text/html;charset=utf-8' }),
       filename: safeProjectExportFilename('_interaktif.html'),
@@ -13166,9 +14414,64 @@ async function createInteractiveFieldReport() {
   }
 }
 
+async function createVideoFieldReport() {
+  if (!FIELD_PROJECT.id) {
+    showHint(PA_LANG === 'tr' ? 'Önce çalışma açın' : 'Open a project first');
+    openProjectPanel();
+    return;
+  }
+  if (typeof VideoReportGenerator === 'undefined') {
+    showHint(t('report.videoUnsupported'));
+    return;
+  }
+  if (typeof FieldAccessGate !== 'undefined' && FieldAccessGate.hasPin() && !FieldAccessGate.isUnlocked()) {
+    const unlocked = await FieldAccessGate.requireUnlock();
+    if (!unlocked) {
+      showHint(t('gate.unlockSub'), 6000);
+      return;
+    }
+  }
+  if (deviceSecurityBlocksExport()) {
+    showHint(typeof PlanAISecurity !== 'undefined' ? PlanAISecurity.exportBlockedMessage()
+      : (typeof DeviceSecurity !== 'undefined' ? DeviceSecurity.exportBlockedMessage() : 'Export blocked'));
+    return;
+  }
+  closeProjectPanel();
+  setReportProgress(0, t('report.videoProgress'));
+  try {
+    const data = typeof ReportDataBuilder !== 'undefined'
+      ? await ReportDataBuilder.buildFromCurrentProject((p, s) => setReportProgress(Math.min(40, p), s))
+      : await generateProjectReport((p, s) => setReportProgress(Math.min(40, p), s));
+    setReportProgress(45, t('report.videoProgress'));
+    const { blob, ext } = await VideoReportGenerator.generateFromProjectData(
+      data,
+      (p, s) => setReportProgress(p, s || t('report.videoProgress')),
+    );
+    const videoFilename = safeProjectExportFilename(ext || '.mp4');
+    const report = Object.assign({}, data, {
+      videoBlob: blob,
+      videoExt: ext,
+      videoFilename,
+    });
+    await persistProjectReportBundle(report, {});
+    showHint(t('report.videoReady'));
+    await offerFieldExport({
+      blob,
+      filename: videoFilename,
+      mimeType: blob.type || 'video/mp4',
+      kind: 'video',
+    });
+  } catch (e) {
+    console.error('[VideoReport]', e);
+    showHint((PA_LANG === 'tr' ? 'Video rapor: ' : 'Video report: ') + (e.message || e));
+  } finally {
+    hideReportProgress();
+  }
+}
+
 async function createSimulatedFieldReports() {
   if (!FIELD_PROJECT.id) {
-    showHint(PA_LANG === 'tr' ? 'Önce gezi açın veya oluşturun' : 'Open or create a journey first');
+    showHint(PA_LANG === 'tr' ? 'Önce çalışma açın veya oluşturun' : 'Open or create a project first');
     openProjectPanel();
     return;
   }
@@ -13205,7 +14508,7 @@ async function createSimulatedFieldReports() {
       synthesizeDemoVoiceDataUrl,
     });
     const saved = await persistProjectReportBundle(report, { interactiveHtml: report.interactiveHtml });
-    showHint(report.pdfBlob ? t('report.journeyBundleReady') : t('report.demoReady'));
+    showHint(report.pdfBlob ? t('report.projectBundleReady') : t('report.demoReady'));
     if (saved?.rptId) {
       setTimeout(() => { openSavedProjectReport(saved.rptId, 'interactive'); }, 400);
     }
@@ -13271,8 +14574,13 @@ function confirmGpsDenied(msg) {
 }
 
 function setGpsStatus(status) {
+  if ((status === 'denied' || status === 'unavailable') && _gpsFollow) {
+    _gpsFollow = false;
+    _mapBrowseMode = true;
+  }
   _gpsStatus = status;
   updateGpsHud();
+  syncMapLocateButtonUi();
 }
 
 function gpsErrorMessage(err) {
@@ -13330,13 +14638,12 @@ function onGpsWatchError(err) {
 function scheduleGpsFallbackFix() {
   clearTimeout(_gpsRetryTimer);
   _gpsRetryTimer = setTimeout(() => {
-    if (!_fieldGpsOn || !navigator.geolocation) return;
-    navigator.geolocation.getCurrentPosition(onGpsPosition, onGpsError, {
-      enableHighAccuracy: true, maximumAge: 8000, timeout: 22000,
-    });
-    navigator.geolocation.getCurrentPosition(onGpsPosition, () => {}, {
-      enableHighAccuracy: false, maximumAge: 15000, timeout: 12000,
-    });
+    if (!_fieldGpsOn || !fieldGeoAvailable()) return;
+    if (!gpsHasGpsLock()) gpsRequestNetworkFix();
+    geoGetGps(onGpsGpsWatch, onGpsError, { maximumAge: 8000, timeout: 22000 });
+    if (!gpsHasGpsLock()) {
+      geoGetNetwork(onGpsNetworkWatch, () => {}, { maximumAge: 15000, timeout: 12000 });
+    }
   }, 1200);
 }
 
@@ -13403,38 +14710,46 @@ function updateGpsHud() {
     primaryBtn.classList.add('stop');
   }
   document.getElementById('btn-gps-follow')?.classList.toggle('active', _gpsFollow);
-  document.getElementById('btn-map-locate')?.classList.toggle('active', !!_gpsFollow);
+  syncMapLocateButtonUi();
   updateGpsTrackHud();
   updateGpsTestPanel();
 }
 
-function onGpsPosition(pos) {
+function onGpsPosition(pos, opts) {
+  opts = opts || { highAccuracy: true };
+  const isNetwork = opts.highAccuracy === false;
   clearTimeout(_gpsFirstFixTimer);
   _gpsDenyStreak = 0;
   _gpsLastWatchTick = Date.now();
   _gpsPositionTick++;
   const hwAge = pos.timestamp ? Date.now() - pos.timestamp : 0;
   if (hwAge > GPS_STALE_FIX_MS) {
-    gpsDbgLog('POSITION', 'stale fix skipped', Math.round(hwAge) + 'ms');
-    gpsScheduleAgpsRefresh(true);
+    gpsDbgLog('POSITION', 'stale fix skipped', Math.round(hwAge) + 'ms', isNetwork ? 'net' : 'gps');
+    if (!isNetwork) gpsScheduleAgpsRefresh(true);
     return;
   }
-  const rawFix = {
-    lat: pos.coords.latitude,
-    lon: pos.coords.longitude,
-    accuracy: pos.coords.accuracy,
-    altitude: pos.coords.altitude,
-    heading: pos.coords.heading,
-    speed: pos.coords.speed,
-    ts: Date.now(),
-  };
+  const rawFix = gpsRawFixFromPosition(pos, isNetwork ? 'network' : 'gps');
+
+  if (isNetwork) {
+    if (gpsHasGpsLock()) return;
+    const acc = rawFix.accuracy || 999;
+    if (acc > GPS_NETWORK_DISPLAY_MAX_M) return;
+    if (_fieldGpsFix && _gpsFixSource === 'gps' && acc >= (_fieldGpsFix.accuracy || 999)) return;
+    gpsDbgLog('POSITION', 'network', rawFix.lat.toFixed(6), rawFix.lon.toFixed(6),
+      '±' + Math.round(acc) + 'm', 'tick', _gpsPositionTick);
+    applyNetworkCoarseFix(rawFix);
+    return;
+  }
+
   if (!gpsAcceptLiveFix(rawFix)) {
     gpsScheduleAgpsRefresh(true);
     if (!_fieldGpsFix) setGpsStatus('searching');
     return;
   }
   _fieldGpsFix = gpsFuseLiveFix(rawFix);
-  gpsDbgLog('POSITION', _fieldGpsFix.lat.toFixed(6), _fieldGpsFix.lon.toFixed(6),
+  _fieldGpsFix.source = 'gps';
+  _gpsFixSource = 'gps';
+  gpsDbgLog('POSITION', 'gps', _fieldGpsFix.lat.toFixed(6), _fieldGpsFix.lon.toFixed(6),
     '±' + Math.round(_fieldGpsFix.accuracy || 0) + 'm', 'tick', _gpsPositionTick);
   const acc = _fieldGpsFix.accuracy || 999;
   setGpsStatus(gpsClassifyFixAccuracy(acc));
@@ -13451,13 +14766,16 @@ function onGpsPosition(pos) {
   updateGpsMovementState(_fieldGpsFix);
   ensureGpsMotionLoop();
   updateGpsHud();
+  if (_pendingInitialLiveCenter && _gpsFollow) requestInitialLiveMapCenter();
+  if (_inspectionMetaGpsPending) scheduleInspectionMetaFromGps();
   gpsTrackOnPosition(pos);
+  if (acc <= GPS_AGPS_WEAK_THRESHOLD_M) gpsClearNetworkWatch();
   gpsScheduleAgpsRefresh(acc > GPS_AGPS_WEAK_THRESHOLD_M);
 }
 
 function startGpsWatch() {
   clearGpsTimers();
-  if (!navigator.geolocation) {
+  if (!fieldGeoAvailable()) {
     setGpsStatus('unavailable');
     showHint(t('gps.err.noApi'));
     return false;
@@ -13474,21 +14792,25 @@ function startGpsWatch() {
   document.getElementById('btn-field-gps')?.classList.add('active');
   _gpsDenyStreak = 0;
   _gpsPositionTick = 0;
+  _gpsFixSource = 'none';
   gpsClearFixFusion();
-  const optsHi = { enableHighAccuracy: true, maximumAge: 1000, timeout: 30000 };
-  const optsLo = { enableHighAccuracy: false, maximumAge: 8000, timeout: 20000 };
-  const optsAgps = { enableHighAccuracy: true, maximumAge: 0, timeout: 35000 };
-  gpsDbgLog('GPS', 'watchPosition start', optsHi);
-  _gpsWatchId = navigator.geolocation.watchPosition(onGpsPosition, onGpsWatchError, optsHi);
+  const optsHi = { maximumAge: 1000, timeout: 30000 };
+  const optsAgps = { maximumAge: 0, timeout: 35000 };
+  gpsDbgLog('GPS', 'dual watch start (network first + gps)', optsHi,
+    typeof FieldGeolocation !== 'undefined' ? FieldGeolocation.platform() : 'web');
+  gpsRequestNetworkFix();
+  gpsStartNetworkWatch();
+  _gpsWatchId = geoWatchGps(onGpsGpsWatch, onGpsWatchError, optsHi);
   startGpsWatchdog();
   refreshGpsTestPermission();
-  navigator.geolocation.getCurrentPosition(onGpsPosition, e => onGpsError(e, false), optsAgps);
+  geoGetGps(onGpsGpsWatch, e => onGpsError(e, false), optsAgps);
   scheduleGpsFallbackFix();
   gpsScheduleAgpsRefresh(true);
   _gpsFirstFixTimer = setTimeout(() => {
     if (_fieldGpsOn && !_fieldGpsFix) {
       setGpsStatus('searching');
-      navigator.geolocation.getCurrentPosition(onGpsPosition, e => onGpsError(e, false), optsLo);
+      gpsRequestNetworkFix();
+      geoGetGps(onGpsGpsWatch, e => onGpsError(e, false), optsHi);
       showHint(t('gps.hint.waiting'), 5000);
     }
   }, 14000);
@@ -13504,8 +14826,9 @@ function stopGpsWatch(clearUi) {
   stopGpsMotionLoop();
   unbindGpsCompassListener();
   resetGpsMovementEngine();
+  gpsClearNetworkWatch();
   if (_gpsWatchId != null) {
-    navigator.geolocation.clearWatch(_gpsWatchId);
+    geoClearWatch(_gpsWatchId);
     _gpsWatchId = null;
     gpsDbgLog('GPS', 'watchPosition cleared');
   }
@@ -13548,7 +14871,8 @@ function ensureFieldGpsSessionActive(silent) {
 }
 
 /** After hub / project open: request location permission, then keep GPS + follow on. */
-async function activateFieldLocationSession(silent) {
+async function activateFieldLocationSession(silent, opts) {
+  opts = opts || {};
   if (!FIELD_MODE || !FIELD_PROJECT.id) return false;
   if (typeof FieldPermissions !== 'undefined') {
     const ok = await FieldPermissions.request('location', {
@@ -13556,7 +14880,17 @@ async function activateFieldLocationSession(silent) {
     });
     if (!ok && FieldPermissions.isNative()) return false;
   }
+  if (typeof FieldGeolocation !== 'undefined' && FieldGeolocation.isNative()) {
+    await FieldGeolocation.requestPermissions();
+  }
   const started = ensureFieldGpsSessionActive(!!silent);
+  if (opts.liveFollow) {
+    _mapBrowseMode = false;
+    ensureFieldLiveLocationFollow();
+    requestInitialLiveMapCenter();
+    if (!silent) showHint(t('gps.hint.liveOn'), 3200);
+  }
+  if (opts.expandHud && _fieldGpsOn) expandGpsFieldHudForSession();
   if (started || _fieldGpsOn) updateGpsHud();
   return started || _fieldGpsOn;
 }
@@ -13640,18 +14974,36 @@ function centerMapToGps() {
 
 function mapControlLocate() {
   touchGpsHudActivity();
-  if (!_fieldGpsOn) {
-    startFieldGpsSession();
-    showHint(t('gps.hint.liveOn'));
-    return;
-  }
-  const g = getGpsDisplayFix();
-  if (!g) {
-    showHint(t('gps.hint.pending'));
-    return;
-  }
-  resumeLiveMapFollow();
-  showHint(t('gps.hint.centered'));
+  markInspectionMetaAwaitingGps();
+  scheduleInspectionMetaFromGps({ refreshInspectionStart: true });
+
+  void (async () => {
+    if (!FIELD_PROJECT.id) {
+      showHint(t('gps.hint.openFirst'));
+      return;
+    }
+    _mapBrowseMode = false;
+    _gpsFollow = true;
+    _pendingInitialLiveCenter = true;
+    syncMapLocateButtonUi();
+    if (!_fieldGpsOn) {
+      await activateFieldLocationSession(false, { liveFollow: true });
+      syncMapLocateButtonUi();
+      updateGpsHud();
+      return;
+    }
+    resumeGpsAfterInterruption();
+    resumeLiveMapFollow();
+    const g = getGpsDisplayFix();
+    if (g) {
+      void refreshInspectionMetadataFromGps({ force: true, refreshInspectionStart: true });
+      showHint(t('gps.hint.liveOn'));
+    } else {
+      showHint(t('gps.hint.pending'));
+    }
+    syncMapLocateButtonUi();
+    updateGpsHud();
+  })();
 }
 
 function mapZoomStep(factor) {
@@ -13687,7 +15039,7 @@ function resumeGpsAfterInterruption() {
   const stale = Date.now() - (_gpsLastWatchTick || 0);
   if (_gpsWatchId == null || stale > 8000) {
     if (_gpsWatchId != null) {
-      navigator.geolocation.clearWatch(_gpsWatchId);
+      geoClearWatch(_gpsWatchId);
       _gpsWatchId = null;
     }
     restartGpsWatchOnly();
@@ -13839,10 +15191,14 @@ function getObservationCluster(lat, lon, radiusM) {
   const photos = getFieldPhotosSorted().filter(p =>
     p.lat != null && p.lon != null && haversineM(lat, lon, p.lat, p.lon) <= r
   );
+  const videos = S.objects.filter(o =>
+    o.type === 'field_video' && o.visible !== false && o.lat != null && o.lon != null &&
+    haversineM(lat, lon, o.lat, o.lon) <= r
+  ).map(o => { normalizeFieldVideoObject(o); return o; });
   const notes = getFieldNotesSorted().filter(n =>
     n.lat != null && n.lon != null && haversineM(lat, lon, n.lat, n.lon) <= r
   );
-  return { photos, notes };
+  return { photos, videos, notes };
 }
 
 let _observationPopupGen = 0;
@@ -13862,6 +15218,14 @@ function revokeObservationPopupImages() {
     aud.removeAttribute('src');
     aud.pause?.();
   });
+  document.querySelectorAll('#fnp-body .fnp-video-player').forEach(vid => {
+    if (vid._blobUrl) {
+      URL.revokeObjectURL(vid._blobUrl);
+      vid._blobUrl = null;
+    }
+    vid.removeAttribute('src');
+    vid.pause?.();
+  });
 }
 
 function fieldPhotoNoteText(photo) {
@@ -13871,6 +15235,23 @@ function fieldPhotoNoteText(photo) {
   const title = String(photo?.title || '').trim();
   if (cap && cap !== title) return cap;
   return '';
+}
+
+async function loadVideoIntoObservationPopup(video, gen) {
+  const el = document.querySelector('#fnp-body .fnp-video-player[data-video-id="' + video.id + '"]');
+  if (!el) return;
+  const row = await getPhotoBlobRecord(video.videoId, 'video');
+  if (gen != null && gen !== _observationPopupGen) return;
+  const blob = row?.data;
+  if (!blob) {
+    el.insertAdjacentHTML('afterend', '<div class="fnp-photo-desc-empty">' +
+      (PA_LANG === 'tr' ? 'Video yüklenemedi' : 'Video failed to load') + '</div>');
+    return;
+  }
+  if (el._blobUrl) URL.revokeObjectURL(el._blobUrl);
+  el._blobUrl = URL.createObjectURL(blob);
+  el.src = el._blobUrl;
+  el.load();
 }
 
 async function loadPhotoIntoObservationPopup(photo, gen) {
@@ -13952,6 +15333,7 @@ async function showFieldObservationPopup(primary) {
   const gen = ++_observationPopupGen;
   if (primary.type === 'field_note') normalizeFieldNoteObject(primary);
   if (primary.type === 'field_photo') normalizeFieldPhotoObject(primary);
+  if (primary.type === 'field_video') normalizeFieldVideoObject(primary);
 
   closeFieldPhotoViewer();
   revokeObservationPopupImages();
@@ -13959,7 +15341,8 @@ async function showFieldObservationPopup(primary) {
   const cluster = getObservationCluster(primary.lat, primary.lon);
   _observationPopupPrimaryId = primary.id;
   _notePopupId = primary.type === 'field_note' ? primary.id : (cluster.notes[0]?.id || null);
-  _fieldCtxPhotoId = primary.type === 'field_photo' ? primary.id : (cluster.photos[0]?.id || null);
+  _fieldCtxPhotoId = (primary.type === 'field_photo' || primary.type === 'field_video')
+    ? primary.id : (cluster.photos[0]?.id || null);
   S.selectedIds = [primary.id];
   setDeleteButtonVisible(true);
 
@@ -13972,24 +15355,35 @@ async function showFieldObservationPopup(primary) {
   if (numEl) {
     if (primary.type === 'field_photo') {
       numEl.textContent = '📷 #' + (primary.photoNum || '?');
+    } else if (primary.type === 'field_video') {
+      numEl.textContent = '🎬 #' + (primary.videoNum || '?');
     } else {
       numEl.textContent = '#' + (primary.noteNum || '?');
     }
-    if (cluster.photos.length && cluster.notes.length) {
-      numEl.textContent += ' · ' + cluster.photos.length + '📷 ' + cluster.notes.length + '📝';
+    if (cluster.photos.length || cluster.videos.length || cluster.notes.length) {
+      const parts = [];
+      if (cluster.photos.length) parts.push(cluster.photos.length + '📷');
+      if (cluster.videos.length) parts.push(cluster.videos.length + '🎬');
+      if (cluster.notes.length) parts.push(cluster.notes.length + '📝');
+      if (parts.length) numEl.textContent += ' · ' + parts.join(' ');
     }
   }
   if (editBtn) {
     editBtn.textContent = primary.type === 'field_photo'
       ? (PA_LANG === 'tr' ? 'Fotoğraf' : 'Photo')
-      : (PA_LANG === 'tr' ? 'Düzenle' : 'Edit');
+      : primary.type === 'field_video'
+        ? (PA_LANG === 'tr' ? 'Video' : 'Video')
+        : (PA_LANG === 'tr' ? 'Düzenle' : 'Edit');
   }
 
   let html = '';
   const photos = cluster.photos.slice();
+  const videos = cluster.videos.slice();
   const notes = cluster.notes.slice();
   if (primary.type === 'field_photo') {
     photos.sort((a, b) => (a.id === primary.id ? -1 : b.id === primary.id ? 1 : 0));
+  } else if (primary.type === 'field_video') {
+    videos.sort((a, b) => (a.id === primary.id ? -1 : b.id === primary.id ? 1 : 0));
   } else if (primary.type === 'field_note') {
     notes.sort((a, b) => (a.id === primary.id ? -1 : b.id === primary.id ? 1 : 0));
   }
@@ -14025,6 +15419,22 @@ async function showFieldObservationPopup(primary) {
     return block;
   };
 
+  const buildVideosHtml = () => {
+    if (!videos.length) return '';
+    let block = '<div class="fnp-section-title">' + (PA_LANG === 'tr' ? 'Video notlar' : 'Video notes') + '</div>';
+    videos.forEach(video => {
+      normalizeFieldVideoObject(video);
+      const primaryCls = video.id === primary.id ? ' fnp-primary' : '';
+      block += '<div class="fnp-photo-block fnp-video-block' + primaryCls + '">';
+      block += '<div class="fnp-photo-lbl">🎬 ' + escapeHtml(video.title || 'Video') + '</div>';
+      block += '<video class="fnp-video-player" controls playsinline preload="metadata" data-video-id="' + video.id + '"></video>';
+      block += '<div class="fnp-meta">' + formatFieldLocalDateTime(video.timestamp) +
+        (video.duration ? ' · ' + Math.round(video.duration) + ' sn' : '') + '</div>';
+      block += '</div>';
+    });
+    return block;
+  };
+
   const buildNotesHtml = () => {
     if (!notes.length) return '';
     let block = '<div class="fnp-notes-section"><div class="fnp-section-title">' +
@@ -14053,12 +15463,14 @@ async function showFieldObservationPopup(primary) {
   };
 
   if (primary.type === 'field_note') {
-    html += buildNotesHtml() + buildPhotosHtml();
+    html += buildNotesHtml() + buildPhotosHtml() + buildVideosHtml();
+  } else if (primary.type === 'field_video') {
+    html += buildVideosHtml() + buildPhotosHtml() + buildNotesHtml();
   } else {
-    html += buildPhotosHtml() + buildNotesHtml();
+    html += buildPhotosHtml() + buildVideosHtml() + buildNotesHtml();
   }
 
-  if (!photos.length && !notes.length) {
+  if (!photos.length && !videos.length && !notes.length) {
     html = '<div style="color:var(--muted);">' + (PA_LANG === 'tr' ? 'İçerik yok' : 'No content') + '</div>';
   }
 
@@ -14073,10 +15485,13 @@ async function showFieldObservationPopup(primary) {
     if (prim) prim.scrollIntoView({ block: 'start', behavior: 'smooth' });
   });
 
-  await Promise.all(photos.flatMap(p => [
-    loadPhotoIntoObservationPopup(p, gen),
-    loadPhotoVoiceIntoObservationPopup(p),
-  ]));
+  await Promise.all([
+    ...photos.flatMap(p => [
+      loadPhotoIntoObservationPopup(p, gen),
+      loadPhotoVoiceIntoObservationPopup(p),
+    ]),
+    ...videos.map(v => loadVideoIntoObservationPopup(v, gen)),
+  ]);
 }
 
 function editFromObservationPopup() {
@@ -14085,7 +15500,7 @@ function editFromObservationPopup() {
   if (!obj) return;
   closeNotePopup();
   if (obj.type === 'field_note') openFieldNoteEditor(obj.id);
-  else if (obj.type === 'field_photo') openFieldPhotoDetail(obj.id);
+  else if (obj.type === 'field_photo' || obj.type === 'field_video') openFieldPhotoDetail(obj.id);
 }
 
 function editNoteFromPopup() {
@@ -14096,8 +15511,7 @@ function selectNoteFromLayer(id) {
   const n = S.objects.find(o => o.id === id);
   if (!n) return;
   setActiveLayer('notes');
-  const b = { minLat: n.lat, maxLat: n.lat, minLon: n.lon, maxLon: n.lon, ok: true };
-  fitMapToLatLonBounds(b);
+  centerMapOnFieldObject(n);
   scheduleRender();
   requestAnimationFrame(() => showNotePopup(n));
 }
@@ -14245,7 +15659,7 @@ function requireProject(fn) {
       return;
     }
     openProjectPanel();
-    showHint('Önce gezi oluşturun veya açın');
+    showHint('Önce saha çalışması oluşturun veya açın');
     return;
   }
   fn();
@@ -14552,7 +15966,11 @@ async function fieldPhotoCaptureViaCapacitor() {
   }
 }
 
-function closeFieldCameraCaptureUi() {
+function closeFieldCameraCaptureUi(opts) {
+  const keepPano = !!(opts && opts.keepPano);
+  if (!keepPano && window._fieldCameraPanoMode && typeof FieldTrialCapture !== 'undefined') {
+    FieldTrialCapture.clearPanoMode();
+  }
   const ov = document.getElementById('field-camera-overlay');
   const video = document.getElementById('field-camera-video');
   ov?.classList.remove('open');
@@ -14575,7 +15993,8 @@ async function openFieldCameraCaptureUi() {
     const ok = await FieldPermissions.request('camera', { hintDenied: t('photo.camDenied') });
     if (!ok) return false;
   }
-  closeFieldCameraCaptureUi();
+  const keepPano = !!window._fieldCameraPanoMode;
+  closeFieldCameraCaptureUi({ keepPano });
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: { ideal: _fieldCameraFacing }, width: { ideal: 1920 }, height: { ideal: 1080 } },
@@ -14587,6 +16006,9 @@ async function openFieldCameraCaptureUi() {
     ov.classList.add('open');
     ov.setAttribute('aria-hidden', 'false');
     document.body.classList.add('field-camera-open');
+    if (keepPano && typeof FieldTrialCapture !== 'undefined' && FieldTrialCapture.refreshPanoGuide) {
+      FieldTrialCapture.refreshPanoGuide();
+    }
     return true;
   } catch (_) {
     return false;
@@ -14596,13 +16018,18 @@ async function openFieldCameraCaptureUi() {
 async function fieldCameraFlip() {
   _fieldCameraFacing = _fieldCameraFacing === 'environment' ? 'user' : 'environment';
   if (!_fieldCameraStream) return;
-  closeFieldCameraCaptureUi();
+  const keepPano = !!window._fieldCameraPanoMode;
+  closeFieldCameraCaptureUi({ keepPano });
   await openFieldCameraCaptureUi();
 }
 
 async function fieldCameraShutter() {
   const video = document.getElementById('field-camera-video');
   if (!video?.videoWidth) return;
+  if (window._fieldCameraPanoMode && typeof FieldTrialCapture !== 'undefined') {
+    await FieldTrialCapture.onPanoShutter(video);
+    return;
+  }
   const c = document.createElement('canvas');
   c.width = video.videoWidth;
   c.height = video.videoHeight;
@@ -14624,11 +16051,14 @@ function fieldPhotoCaptureCameraFileInput() {
 }
 
 function ensurePhotosLayer() {
-  if (!S.layers.find(l => l.id === FIELD_PHOTOS_LAYER)) {
+  let layer = S.layers.find(l => l.id === FIELD_PHOTOS_LAYER);
+  if (!layer) {
     S.layers.push({
       id: FIELD_PHOTOS_LAYER, name: '📷 Fotoğraflar', color: '#8e44ad',
       order: 6, visible: true, locked: false,
     });
+  } else {
+    layer.visible = true;
   }
 }
 
@@ -14710,7 +16140,7 @@ function boundsForGpsTrack(obj) {
   return { minLat, maxLat, minLon, maxLon, ok: minLat <= maxLat && minLon <= maxLon };
 }
 
-let _gpsTrackReplay = { raf: null, objId: null, verts: null, u: 0, pos: null };
+let _gpsTrackScrub = { raf: null, objId: null, verts: null, u: 0, pos: null };
 
 function lerpAlongTrackVerts(verts, u) {
   if (!verts || verts.length < 2) return verts?.[0] ? { lat: verts[0].lat, lon: verts[0].lon } : null;
@@ -14734,13 +16164,13 @@ function lerpAlongTrackVerts(verts, u) {
   return { lat: verts[verts.length - 1].lat, lon: verts[verts.length - 1].lon };
 }
 
-function stopGpsTrackReplay() {
-  if (_gpsTrackReplay.raf) cancelAnimationFrame(_gpsTrackReplay.raf);
-  _gpsTrackReplay = { raf: null, objId: null, verts: null, u: 0, pos: null };
+function stopGpsTrackScrub() {
+  if (_gpsTrackScrub.raf) cancelAnimationFrame(_gpsTrackScrub.raf);
+  _gpsTrackScrub = { raf: null, objId: null, verts: null, u: 0, pos: null };
   scheduleRender();
 }
 
-function playGpsTrackReplay(objId) {
+function playGpsTrackScrub(objId) {
   const obj = S.objects.find(o => o.id === objId);
   const verts = obj?.vertices;
   if (!obj || obj.type !== 'field_gps_track' || !verts || verts.length < 2) return;
@@ -14748,45 +16178,43 @@ function playGpsTrackReplay(objId) {
     showHint(PA_LANG === 'tr' ? 'Önce rota kaydını durdurun' : 'Stop track recording first');
     return;
   }
-  stopGpsTrackReplay();
+  stopGpsTrackScrub();
   selectGpsTrackFromLayer(objId);
   const t0 = verts[0].ts || 0;
   const t1 = verts[verts.length - 1].ts || 0;
   const dur = Math.max(4000, Math.min(90000, t1 > t0 ? t1 - t0 : verts.length * 700));
   const start = performance.now();
-  _gpsTrackReplay.objId = objId;
-  _gpsTrackReplay.verts = verts;
+  _gpsTrackScrub.objId = objId;
+  _gpsTrackScrub.verts = verts;
   showHint(PA_LANG === 'tr' ? 'Rota oynatılıyor…' : 'Playing track…');
   const tick = (now) => {
     const u = Math.min(1, (now - start) / dur);
-    _gpsTrackReplay.u = u;
-    _gpsTrackReplay.pos = lerpAlongTrackVerts(verts, u);
-    if (_gpsTrackReplay.pos) {
-      panViewportToLatLon(_gpsTrackReplay.pos.lat, _gpsTrackReplay.pos.lon, 0.11);
+    _gpsTrackScrub.u = u;
+    _gpsTrackScrub.pos = lerpAlongTrackVerts(verts, u);
+    if (_gpsTrackScrub.pos) {
+      panViewportToLatLon(_gpsTrackScrub.pos.lat, _gpsTrackScrub.pos.lon, 0.11);
     }
     scheduleRender();
-    if (u < 1) _gpsTrackReplay.raf = requestAnimationFrame(tick);
+    if (u < 1) _gpsTrackScrub.raf = requestAnimationFrame(tick);
     else {
-      _gpsTrackReplay.raf = null;
-      showHint(PA_LANG === 'tr' ? 'Rota oynatma tamamlandı' : 'Track replay finished');
+      _gpsTrackScrub.raf = null;
+      showHint(PA_LANG === 'tr' ? 'Rota oynatma tamamlandı' : 'Track playback finished');
     }
   };
-  _gpsTrackReplay.raf = requestAnimationFrame(tick);
+  _gpsTrackScrub.raf = requestAnimationFrame(tick);
 }
 
 function selectGpsTrackFromLayer(id) {
   const tr = S.objects.find(o => o.id === id);
   if (!tr || tr.type !== 'field_gps_track') return;
-  stopGpsTrackReplay();
+  stopGpsTrackScrub();
   normalizeFieldGpsTrackObject(tr);
   setActiveLayer(FIELD_GPS_LAYER);
   S.selectedIds = [tr.id];
   setDeleteButtonVisible(true);
   updateSelPanel(tr);
-  const b = boundsForGpsTrack(tr);
-  if (b.ok) fitMapToLatLonBounds(b);
+  centerMapOnFieldObject(tr);
   buildLayerPanel();
-  scheduleRender();
 }
 
 function deleteFieldGpsTrackById(objId, ev) {
@@ -14833,13 +16261,31 @@ function getFieldPhotosSorted() {
     .sort((a, b) => (a.photoNum || 0) - (b.photoNum || 0));
 }
 
+function getFieldPhotosLayerItems() {
+  return S.objects
+    .filter(o => o.type === 'field_photo' || o.type === 'field_video')
+    .map(o => {
+      if (o.type === 'field_photo') normalizeFieldPhotoObject(o);
+      else if (o.type === 'field_video') normalizeFieldVideoObject(o);
+      return o;
+    })
+    .sort((a, b) => (a.photoNum || a.videoNum || 0) - (b.photoNum || b.videoNum || 0));
+}
+
 function selectPhotoFromLayer(id) {
   const p = S.objects.find(o => o.id === id);
-  if (!p || p.type !== 'field_photo') return;
+  if (!p || (p.type !== 'field_photo' && p.type !== 'field_video')) return;
+  if (p.type === 'field_video') {
+    setActiveLayer(FIELD_PHOTOS_LAYER);
+    normalizeFieldVideoObject(p);
+    centerMapOnFieldObject(p);
+    scheduleRender();
+    requestAnimationFrame(() => showFieldObservationPopup(p));
+    return;
+  }
   normalizeFieldPhotoObject(p);
   setActiveLayer(FIELD_PHOTOS_LAYER);
-  const b = { minLat: p.lat, maxLat: p.lat, minLon: p.lon, maxLon: p.lon, ok: true };
-  fitMapToLatLonBounds(b);
+  centerMapOnFieldObject(p);
   scheduleRender();
   requestAnimationFrame(() => showFieldObservationPopup(p));
 }
@@ -14855,6 +16301,27 @@ function normalizeFieldPhotoObject(o) {
   if (!o.title) o.title = 'Foto ' + o.photoNum;
   o.timestamp = o.timestamp || o.createdAt || new Date().toISOString();
   o.description = o.description ?? (o.caption && o.caption !== o.title ? o.caption : '') ?? '';
+}
+
+function normalizeFieldVideoObject(o) {
+  if (o.type !== 'field_video') return;
+  o.layerId = FIELD_PHOTOS_LAYER;
+  o.projectId = o.projectId || FIELD_PROJECT.id;
+  if (!o.videoNum) {
+    const m = (o.title || '').match(/Video\s*(\d+)/i);
+    o.videoNum = m ? parseInt(m[1], 10) : getNextVideoNum();
+  }
+  if (!o.title) o.title = 'Video ' + o.videoNum;
+  o.timestamp = o.timestamp || o.createdAt || new Date().toISOString();
+  o.visible = o.visible !== false;
+}
+
+function getNextVideoNum() {
+  let n = 0;
+  S.objects.forEach((o) => {
+    if (o.type === 'field_video' && (o.videoNum || 0) > n) n = o.videoNum;
+  });
+  return n + 1;
 }
 
 function makeFieldPhoto(lat, lon, photoId, photoNum, title) {
@@ -15065,6 +16532,19 @@ function activateFieldPhotoTool() {
   });
 }
 
+function activateFieldVideoTool() {
+  requireProject(() => {
+    document.querySelectorAll('.tool-btn[data-tool]').forEach(b => b.classList.remove('active'));
+    document.getElementById('btn-field-photo-tool')?.classList.remove('active');
+    closeFieldPhotoSheet();
+    if (typeof FieldTrialCapture !== 'undefined') {
+      FieldTrialCapture.startVideoNote();
+      return;
+    }
+    showHint(t('trial.videoUnsupported'));
+  });
+}
+
 function attachFieldPhoto() { activateFieldPhotoTool(); }
 
 function openFieldPermissionsPanel() {
@@ -15172,6 +16652,7 @@ async function ingestFieldPhoto(file) {
   const obj = makeFieldPhoto(lat, lon, photoId, photoNum, title);
   obj.gpsSource = gpsSource;
   S.objects.push(obj);
+  _lastIngestedPhotoId = obj.id;
   ensurePhotosLayer();
   await prefetchPhotoThumb(obj);
   S.selectedIds = [obj.id];
@@ -15182,12 +16663,217 @@ async function ingestFieldPhoto(file) {
   openFieldPhotoVoiceSheet(obj.id);
   if (_fieldGpsOn) resumeGpsAfterInterruption();
   showHint(title + ' kaydedildi · ' + (gpsSource === 'exif' ? 'EXIF GPS' : gpsSource === 'gps' ? 'Canlı GPS' : 'Harita merkezi'));
+  return obj.id;
+}
+
+let _lastIngestedPhotoId = null;
+
+function markLastPhotoPanorama() {
+  const o = S.objects.find(x => x.id === _lastIngestedPhotoId)
+    || [...S.objects].reverse().find(x => x.type === 'field_photo');
+  if (!o) return;
+  o.isPanorama = true;
+  if (!/\(Pano\)/i.test(o.title || '')) o.title = (o.title || 'Foto') + ' (Pano)';
+  scheduleProjectSave();
+  scheduleRender();
 }
 
 function notePlacementLatLon() {
   if (_fieldGpsFix) return { lat: _fieldGpsFix.lat, lon: _fieldGpsFix.lon };
   const c = worldToLatLon((CW / 2 - S.tx) / S.scale, (CH / 2 - getTopBarH() - S.ty) / S.scale);
   return { lat: c.lat, lon: c.lon };
+}
+
+function videoNotePlacement() {
+  if (_fieldGpsFix) {
+    return { lat: _fieldGpsFix.lat, lon: _fieldGpsFix.lon, gpsSource: 'gps' };
+  }
+  const p = notePlacementLatLon();
+  return { lat: p.lat, lon: p.lon, gpsSource: _fieldGpsOn ? 'gps' : 'map' };
+}
+
+async function thumbFromVideoBlob(blob, mime) {
+  const timeoutMs = 4000;
+  const work = new Promise((resolve) => {
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    const url = URL.createObjectURL(blob);
+    const v = document.createElement('video');
+    v.muted = true;
+    v.playsInline = true;
+    v.setAttribute('playsinline', '');
+    v.setAttribute('webkit-playsinline', 'true');
+    v.preload = 'auto';
+    const cleanup = () => { try { URL.revokeObjectURL(url); } catch (_) {} };
+    const capture = () => {
+      try {
+        if (!v.videoWidth) { cleanup(); finish(null); return; }
+        const c = document.createElement('canvas');
+        const w = Math.min(320, v.videoWidth || 320);
+        const h = Math.max(1, Math.round((v.videoHeight || 180) * (w / (v.videoWidth || w))));
+        c.width = w;
+        c.height = h;
+        c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+        c.toBlob((b) => { cleanup(); finish(b); }, 'image/jpeg', 0.82);
+      } catch (_) {
+        cleanup();
+        finish(null);
+      }
+    };
+    const seekThumb = () => {
+      const t = Math.min(0.35, Math.max(0.05, (v.duration || 1) * 0.12));
+      try {
+        v.currentTime = t;
+      } catch (_) {
+        capture();
+      }
+    };
+    v.onerror = () => { cleanup(); finish(null); };
+    v.onseeked = capture;
+    v.onloadedmetadata = () => {
+      v.play().then(() => {
+        v.pause();
+        seekThumb();
+      }).catch(() => seekThumb());
+    };
+    v.onloadeddata = () => {
+      if (!settled && v.readyState >= 2 && v.currentTime === 0) seekThumb();
+    };
+    v.src = url;
+    if (mime) v.type = mime;
+    v.load();
+  });
+  return Promise.race([
+    work,
+    new Promise((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+  ]);
+}
+
+function kickFieldMapRender() {
+  scheduleRender();
+  requestAnimationFrame(() => scheduleRender());
+  const ua = navigator.userAgent || '';
+  const ios = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1);
+  if (ios) {
+    setTimeout(() => scheduleRender(), 80);
+    setTimeout(() => scheduleRender(), 280);
+  }
+}
+
+async function ingestFieldVideo(blob, mime, durationSec) {
+  if (!blob?.size) {
+    showHint(t('trial.videoEmpty') || 'Kayıt boş');
+    return;
+  }
+  if (!FIELD_PROJECT.id) bootstrapFieldProjectSync();
+  if (!FIELD_PROJECT.id) await ensureFieldProjectId();
+  if (!FIELD_PROJECT.id) {
+    showHint('Önce saha çalışması oluşturun veya açın');
+    return;
+  }
+  let { lat, lon, gpsSource } = videoNotePlacement();
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+    const p = notePlacementLatLon();
+    lat = p.lat;
+    lon = p.lon;
+    gpsSource = 'map';
+  }
+  const videoId = 'vid_' + Date.now();
+  const videoNum = getNextVideoNum();
+  const title = (t('trial.videoTitle') || 'Video') + ' ' + videoNum;
+  const ts = new Date().toISOString();
+  const blobMime = mime || blob.type || 'video/webm';
+  const isPosterOnly = blobMime.startsWith('image/');
+
+  const obj = {
+    id: uid(),
+    type: 'field_video',
+    videoId,
+    videoNum,
+    projectId: FIELD_PROJECT.id,
+    title,
+    lat,
+    lon,
+    gpsSource,
+    duration: durationSec,
+    timestamp: ts,
+    createdAt: ts,
+    description: '',
+    layerId: FIELD_PHOTOS_LAYER,
+    visible: true,
+    locked: false,
+    videoPosterOnly: isPosterOnly,
+    isVideoNote: true,
+  };
+  normalizeFieldVideoObject(obj);
+  S.objects.push(obj);
+  ensurePhotosLayer();
+  const photosLayer = S.layers.find(l => l.id === FIELD_PHOTOS_LAYER);
+  if (photosLayer) photosLayer.visible = true;
+  setActiveLayer(FIELD_PHOTOS_LAYER);
+  S.selectedIds = [obj.id];
+  pushHistory();
+  buildLayerPanel();
+  _projectDirty = true;
+  kickFieldMapRender();
+  fitMapToLatLonBounds({ minLat: lat, maxLat: lat, minLon: lon, maxLon: lon, ok: true });
+  showHint(t('trial.videoSaved') + ' (' + durationSec + ' sn) · ' +
+    (gpsSource === 'gps' ? 'GPS' : 'Harita'));
+  requestAnimationFrame(() => {
+    kickFieldMapRender();
+    try { openFieldPhotoDetail(obj.id); } catch (e) { console.error('[openFieldPhotoDetail]', e); }
+  });
+
+  (async () => {
+    try {
+      const db = await openProjectDb();
+      await idbPut(db, 'blobs', {
+        key: projectBlobKey(videoId, 'video'),
+        data: blob,
+        mime: blobMime,
+      });
+      if (isPosterOnly) {
+        await idbPut(db, 'blobs', {
+          key: projectBlobKey(videoId, 'thumb'),
+          data: blob,
+          mime: 'image/jpeg',
+        });
+        await prefetchVideoThumb(obj);
+      } else {
+        let thumbBlob = null;
+        try { thumbBlob = await thumbFromVideoBlob(blob, blobMime); } catch (_) {}
+        if (thumbBlob) {
+          await idbPut(db, 'blobs', {
+            key: projectBlobKey(videoId, 'thumb'),
+            data: thumbBlob,
+            mime: 'image/jpeg',
+          });
+          await prefetchVideoThumb(obj);
+        }
+      }
+      scheduleProjectSave();
+      kickFieldMapRender();
+    } catch (e) {
+      console.error('[ingestFieldVideo]', e);
+      showHint('Video haritaya eklendi; dosya kaydı tamamlanamadı');
+      scheduleProjectSave();
+    }
+  })();
+}
+
+function setRightPanelCollapsed(collapsed) {
+  const panel = document.getElementById('right-panel');
+  const btn = document.getElementById('right-toggle');
+  if (!panel) return;
+  panel.style.display = collapsed ? 'none' : '';
+  if (btn) btn.textContent = collapsed ? '▶' : '◀';
+  document.body.classList.toggle('field-panel-right', !collapsed);
+  document.body.classList.toggle('field-panel-right-hidden', collapsed);
+  resizeCanvas();
 }
 
 function ensureRightPanelVisible() {
@@ -15287,6 +16973,20 @@ async function openFieldPhotoEarthViewer(id) {
   if (title) title.textContent = obj.title || 'Fotoğraf';
   const guideBtn = document.getElementById('fpv-guide');
   if (guideBtn) guideBtn.style.display = resolveObjectGuidanceLatLon(obj) ? 'block' : 'none';
+  const noteWrap = document.getElementById('fpv-note-wrap');
+  const noteEl = document.getElementById('fpv-note');
+  const noteLbl = document.getElementById('fpv-note-label');
+  const noteText = fieldPhotoNoteText(obj);
+  if (noteLbl) noteLbl.textContent = t('photo.noteLabel');
+  if (noteWrap && noteEl) {
+    if (noteText) {
+      noteEl.textContent = noteText;
+      noteWrap.hidden = false;
+    } else {
+      noteEl.textContent = '';
+      noteWrap.hidden = true;
+    }
+  }
   if (foot) {
     foot.textContent = (obj.timestamp ? new Date(obj.timestamp).toLocaleString('tr-TR') : '') +
       (obj.lat != null ? '\n' + obj.lat.toFixed(5) + '°, ' + obj.lon.toFixed(5) + '°' : '') +
@@ -15305,6 +17005,28 @@ async function openFieldPhotoEarthViewer(id) {
   fitMapToLatLonBounds(b);
   buildLayerPanel();
   scheduleRender();
+}
+
+async function prefetchVideoThumb(obj) {
+  if (!obj || obj.type !== 'field_video' || obj._thumbReady) return;
+  const row = await getPhotoBlobRecord(obj.videoId, 'thumb');
+  if (!row?.data) return;
+  const cacheKey = obj.videoId;
+  if (_photoThumbCache.has(cacheKey)) {
+    obj._thumbImg = _photoThumbCache.get(cacheKey);
+    obj._thumbReady = true;
+    return;
+  }
+  const url = URL.createObjectURL(row.data);
+  const img = new Image();
+  img.onload = () => {
+    obj._thumbImg = img;
+    obj._thumbUrl = url;
+    obj._thumbReady = true;
+    _photoThumbCache.set(cacheKey, img);
+    scheduleRender();
+  };
+  img.src = url;
 }
 
 async function prefetchPhotoThumb(obj) {
@@ -15329,14 +17051,32 @@ async function prefetchPhotoThumb(obj) {
 }
 
 function preloadPhotoThumbs() {
-  S.objects.filter(o => o.type === 'field_photo' && o.visible !== false).forEach(o => {
-    prefetchPhotoThumb(o);
+  preloadFieldVideoPinIcon();
+  preloadFieldPhotoPinIcon();
+  S.objects.filter(o => (o.type === 'field_photo' || o.type === 'field_video') && o.visible !== false).forEach(o => {
+    if (o.type === 'field_video') prefetchVideoThumb(o);
+    else prefetchPhotoThumb(o);
   });
 }
 
 function openFieldPhotoDetail(id) {
   const obj = S.objects.find(o => o.id === id);
-  if (!obj || obj.type !== 'field_photo') return;
+  if (!obj) return;
+  if (obj.type === 'field_video') {
+    _fieldCtxPhotoId = id;
+    S.selectedIds = [id];
+    const panel = document.getElementById('right-panel');
+    if (panel?.style.display === 'none') {
+      panel.style.display = 'block';
+      document.body.classList.add('field-panel-right');
+    }
+    if (typeof FieldTrialCapture !== 'undefined') FieldTrialCapture.showVideoPanel(obj);
+    const b = { minLat: obj.lat, maxLat: obj.lat, minLon: obj.lon, maxLon: obj.lon, ok: true };
+    fitMapToLatLonBounds(b);
+    scheduleRender();
+    return;
+  }
+  if (obj.type !== 'field_photo') return;
   normalizeFieldPhotoObject(obj);
   _fieldCtxPhotoId = id;
   S.selectedIds = [id];
@@ -15377,6 +17117,10 @@ function closeFieldPhotoViewer() {
   ov.classList.remove('open');
   const img = document.getElementById('fpv-img');
   if (img) img.removeAttribute('src');
+  const noteWrap = document.getElementById('fpv-note-wrap');
+  const noteEl = document.getElementById('fpv-note');
+  if (noteWrap) noteWrap.hidden = true;
+  if (noteEl) noteEl.textContent = '';
 }
 
 function centerMapOnSelectedPhoto() {
@@ -15403,7 +17147,32 @@ function saveFieldPhotoDetail() {
 
 async function deleteFieldPhotoById(objId) {
   const obj = S.objects.find(o => o.id === objId);
-  if (!obj || obj.type !== 'field_photo') return;
+  if (!obj) return;
+  if (obj.type === 'field_video') {
+    const db = await openProjectDb();
+    await idbDelete(db, 'blobs', projectBlobKey(obj.videoId, 'video'));
+    await idbDelete(db, 'blobs', projectBlobKey(obj.videoId, 'thumb'));
+    if (obj._thumbUrl) URL.revokeObjectURL(obj._thumbUrl);
+    _photoThumbCache.delete(obj.videoId);
+    const vidEl = document.getElementById('field-video-panel-player');
+    if (vidEl) {
+      vidEl.pause();
+      vidEl.removeAttribute('src');
+      if (vidEl._blobUrl) URL.revokeObjectURL(vidEl._blobUrl);
+      vidEl._blobUrl = null;
+    }
+    S.objects = S.objects.filter(o => o.id !== objId);
+    if (_fieldCtxPhotoId === objId) _fieldCtxPhotoId = null;
+    S.selectedIds = [];
+    pushHistory();
+    buildLayerPanel();
+    updateFieldRightPanel(null);
+    scheduleProjectSave();
+    scheduleRender();
+    showHint(t('photo.deleted'));
+    return;
+  }
+  if (obj.type !== 'field_photo') return;
   const db = await openProjectDb();
   await idbDelete(db, 'blobs', projectBlobKey(obj.photoId, 'full'));
   await idbDelete(db, 'blobs', projectBlobKey(obj.photoId, 'thumb'));
@@ -15574,9 +17343,10 @@ function fieldOpenObservationFromTap(obj) {
   setDeleteButtonVisible(true);
   updateSelPanel(obj);
   updateFieldAnalysisActions(obj);
-  if (obj.type === 'field_note' || obj.type === 'field_photo') {
+  if (obj.type === 'field_note' || obj.type === 'field_photo' || obj.type === 'field_video') {
     if (fieldCoarseTouchUi()) ensureRightPanelVisible();
-    showFieldObservationPopup(obj);
+    if (obj.type === 'field_video') openFieldPhotoDetail(obj.id);
+    else showFieldObservationPopup(obj);
   } else {
     closeNotePopup();
   }
@@ -16029,7 +17799,7 @@ function applyFieldModeBoot() {
       FieldAccessGate.deferPin();
     }
   }
-  const hubEl = document.getElementById('field-journey-hub-overlay');
+  const hubEl = document.getElementById('field-start-hub-overlay');
   if (hubEl && hubEl.parentElement !== document.body) document.body.appendChild(hubEl);
   const secEl = document.getElementById('field-security-settings-overlay');
   if (secEl && secEl.parentElement !== document.body) document.body.appendChild(secEl);
@@ -16045,8 +17815,7 @@ function applyFieldModeBoot() {
   S.planningCat = 'none';
   S.showPafta = false;
   if (LAYOUT.mode !== 'off') cancelLayoutDraw();
-  document.body.classList.add('field-panel-right');
-  document.body.classList.remove('field-panel-right-hidden');
+  setRightPanelCollapsed(true);
   initFieldInteractionUx();
   initFieldBrandLogo();
   setDeleteButtonVisible(false);
@@ -16156,6 +17925,7 @@ function initFieldResponsiveLayout() {
     updateFieldMobileViewportClass();
     fitFieldTopBar();
     syncFieldTopbarHeight();
+    requestAnimationFrame(fitFieldTopBar);
   });
   if (topBar) {
     const ro = new ResizeObserver(onLayout);
@@ -16177,23 +17947,37 @@ function syncFieldTopbarHeight() {
   document.documentElement.style.setProperty('--field-topbar-h', h + 'px');
 }
 
+function getFieldTopBarTrack() {
+  const topBar = document.getElementById('top-bar');
+  return topBar?.querySelector('.top-bar-track') || topBar;
+}
+
 function fitFieldTopBar() {
   const topBar = document.getElementById('top-bar');
-  if (!topBar || !FIELD_MODE) return;
+  const track = getFieldTopBarTrack();
+  if (!topBar || !track || !FIELD_MODE) return;
   document.body.classList.remove(
     'field-top-overflow-1', 'field-top-overflow-2', 'field-top-overflow-3',
-    'trial-top-compact-1', 'trial-top-compact-2', 'trial-top-compact-3', 'trial-top-compact-4'
+    'trial-top-compact-1', 'trial-top-compact-2', 'trial-top-compact-3', 'trial-top-compact-4',
+    'trial-top-compact-5', 'trial-top-compact-6'
   );
-  let guard = 0;
-  const maxGuard = document.body.classList.contains('field-trial-ui') ? 4 : 3;
-  while (topBar.scrollWidth > topBar.clientWidth + 2 && guard < maxGuard) {
-    guard++;
-    if (document.body.classList.contains('field-trial-ui')) {
-      document.body.classList.add('trial-top-compact-' + guard);
-    } else {
-      document.body.classList.add('field-top-overflow-' + guard);
+  const trialUi = document.body.classList.contains('field-trial-ui');
+  const phoneScroll = trialUi && window.matchMedia('(max-width: 480px)').matches;
+  if (!phoneScroll) {
+    let guard = 0;
+    const maxGuard = trialUi ? 6 : 3;
+    while (track.scrollWidth > topBar.clientWidth + 2 && guard < maxGuard) {
+      guard++;
+      if (trialUi) {
+        document.body.classList.add('trial-top-compact-' + guard);
+      } else {
+        document.body.classList.add('field-top-overflow-' + guard);
+      }
     }
   }
+  const overflows = track.scrollWidth > topBar.clientWidth + 2;
+  track.style.overflowX = (overflows || phoneScroll) ? 'auto' : 'hidden';
+  if (!trialUi && !overflows) track.style.overflowX = '';
 }
 
 function setFieldInteractionMode(mode, fromStylus) {
@@ -16578,8 +18362,13 @@ function startFieldOnboarding(force) {
       if (localStorage.getItem(FIELD_ONBOARD_LS)) return;
     } catch (_) {}
   }
+  if (typeof hideFieldStartHub === 'function') hideFieldStartHub();
+  if (typeof closeFieldSettingsHub === 'function') closeFieldSettingsHub();
+  if (typeof closeProjectPanel === 'function') closeProjectPanel();
+  if (typeof FieldProjectDetails !== 'undefined') FieldProjectDetails.close(false);
   const root = document.getElementById('field-onboard-root');
   if (!root) return;
+  if (root.parentElement !== document.body) document.body.appendChild(root);
   _fieldOnboardOpen = true;
   document.body.classList.add('field-onboarding-active');
   root.classList.add('active');
@@ -16591,6 +18380,9 @@ function maybeStartFieldOnboarding() {
   if (!FIELD_MODE) return;
   setTimeout(() => startFieldOnboarding(false), 600);
 }
+
+window.startFieldOnboarding = startFieldOnboarding;
+window.maybeStartFieldOnboarding = maybeStartFieldOnboarding;
 
 function toggleFieldLayersPanel() {
   const panel = document.getElementById('right-panel');
@@ -16842,10 +18634,427 @@ function updateFieldPanelForTool(t) {
   }
 }
 
-async function updateFieldCtxProject() {
+function closeFieldPastTripsMenu() {
+  const menu = document.getElementById('field-ctx-project-dropdown');
+  const btn = document.getElementById('field-proj-past-toggle');
+  if (menu) menu.hidden = true;
+  if (btn) btn.classList.remove('open');
+}
+
+function toggleFieldPastProjectsMenu(ev) {
+  ev?.stopPropagation?.();
+  const menu = document.getElementById('field-ctx-project-dropdown');
+  const btn = document.getElementById('field-proj-past-toggle');
+  if (!menu || !btn) return;
+  const open = menu.hidden;
+  if (open) {
+    menu.hidden = false;
+    btn.classList.add('open');
+    const closeOnOutside = (e) => {
+      if (menu.contains(e.target) || btn.contains(e.target)) return;
+      document.removeEventListener('click', closeOnOutside, true);
+      closeFieldPastTripsMenu();
+    };
+    setTimeout(() => document.addEventListener('click', closeOnOutside, true), 0);
+  } else {
+    closeFieldPastTripsMenu();
+  }
+}
+
+function renderFieldProjectPanel(projects) {
+  const currentEl = document.getElementById('field-ctx-project-current');
+  const menuEl = document.getElementById('field-ctx-project-dropdown');
+  const pastBtn = document.getElementById('field-proj-past-toggle');
   const label = document.getElementById('field-ctx-project-label');
-  const listEl = document.getElementById('field-ctx-project-list');
-  if (!listEl) return;
+  if (!currentEl || !menuEl) return;
+  const list = projects || [];
+  const current = list.find(p => p.id === FIELD_PROJECT.id) || {
+    id: FIELD_PROJECT.id,
+    name: FIELD_PROJECT.name,
+    updatedAt: FIELD_PROJECT.createdAt,
+  };
+  if (label) label.textContent = t('panel.projects');
+  currentEl.textContent = projectDisplayName(current.name || FIELD_PROJECT.name || '—');
+  const past = list.filter(p => p.id !== FIELD_PROJECT.id);
+  if (pastBtn) {
+    pastBtn.hidden = past.length === 0;
+    pastBtn.textContent = t('panel.pastProjects');
+  }
+  menuEl.innerHTML = '';
+  if (!past.length) {
+    menuEl.hidden = true;
+    return;
+  }
+  past.forEach(p => {
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'field-proj-pick';
+    row.setAttribute('role', 'menuitem');
+    row.innerHTML = '<span class="field-proj-name">' + escapeHtml(projectDisplayName(p.name)) + '</span>';
+    row.onclick = (e) => {
+      e.stopPropagation();
+      closeFieldPastTripsMenu();
+      openProjectById(p.id).then(() => renderFieldProjectReportsList());
+    };
+    attachProjectDeleteButton(row, p.id);
+    menuEl.appendChild(row);
+  });
+}
+
+function deriveProjectInspectionDate(project, photos, notes, videos) {
+  const stamps = [];
+  const pushTs = (ts) => {
+    if (!ts) return;
+    const t = Date.parse(ts);
+    if (Number.isFinite(t)) stamps.push(t);
+  };
+  (photos || []).forEach(p => pushTs(p.timestamp || p.createdAt));
+  (notes || []).forEach(n => pushTs(n.timestamp || n.createdAt));
+  (videos || []).forEach(v => pushTs(v.timestamp || v.createdAt));
+  (project?.objects || []).forEach(o => {
+    pushTs(o.timestamp || o.createdAt);
+    if (o.type === 'field_gps_track' && o.vertices) {
+      o.vertices.forEach(v => pushTs(v.ts || v.timestamp));
+    }
+  });
+  pushTs(project?.createdAt);
+  const name = String(project?.name || '');
+  const dm = name.match(/(\d{1,2})[.\-/](\d{1,2})[.\-/](\d{4})/);
+  if (dm) {
+    const y = parseInt(dm[3], 10);
+    const mo = parseInt(dm[2], 10) - 1;
+    const d = parseInt(dm[1], 10);
+    const dayStart = new Date(y, mo, d).getTime();
+    const sameDay = stamps.filter(t => {
+      const x = new Date(t);
+      return x.getFullYear() === y && x.getMonth() === mo && x.getDate() === d;
+    });
+    if (sameDay.length) return new Date(Math.min(...sameDay)).toISOString();
+    if (stamps.length) return new Date(dayStart + 12 * 3600000).toISOString();
+  }
+  if (stamps.length) return new Date(Math.min(...stamps)).toISOString();
+  return project?.createdAt || new Date().toISOString();
+}
+
+let _projMetaGeocodeCache = { key: '', at: 0, text: '' };
+let _inspectionMetaGpsPending = false;
+let _inspectionMetaGpsSyncTimer = null;
+
+function inspectionMetaWaitingLabel() {
+  return PA_LANG === 'tr' ? 'GPS bekleniyor…' : 'Waiting for GPS…';
+}
+
+function markInspectionMetaAwaitingGps() {
+  _inspectionMetaGpsPending = true;
+  if (!FIELD_PROJECT.id) return;
+  const md = FIELD_PROJECT.metadata || (FIELD_PROJECT.metadata = {});
+  md.location = inspectionMetaWaitingLabel();
+  delete md.centerLat;
+  delete md.centerLon;
+}
+
+function gpsFixUsableForInspectionMeta(fix) {
+  if (!fix || fix.lat == null || fix.lon == null) return false;
+  if (fix.source === 'network' || _gpsFixSource === 'network') return false;
+  if (_gpsStatus === 'denied' || _gpsStatus === 'unavailable' || _gpsStatus === 'off') return false;
+  const acc = fix.accuracy || 999;
+  if (_inspectionMetaGpsPending) {
+    if (_gpsStatus === 'searching' && acc > 100) return false;
+    if (FIELD_PROJECT.createdAt) {
+      const created = Date.parse(FIELD_PROJECT.createdAt);
+      const fixTs = fix.ts || 0;
+      if (Number.isFinite(created) && fixTs && fixTs + 2000 < created) return false;
+    }
+  }
+  return _gpsStatus === 'connected' || _gpsStatus === 'weak'
+    || (_gpsStatus === 'searching' && acc <= 100);
+}
+
+function scheduleInspectionMetaFromGps(opts) {
+  opts = opts || {};
+  if (!FIELD_PROJECT.id) return;
+  clearTimeout(_inspectionMetaGpsSyncTimer);
+  const delay = opts.immediate ? 0 : 450;
+  _inspectionMetaGpsSyncTimer = setTimeout(() => {
+    void refreshInspectionMetadataFromGps(opts);
+  }, delay);
+}
+
+async function refreshInspectionMetadataFromGps(opts) {
+  opts = opts || {};
+  if (!FIELD_PROJECT.id) return;
+  if (!_inspectionMetaGpsPending && !opts.force) return;
+  if (!gpsFixUsableForInspectionMeta(_fieldGpsFix)) return;
+  const refreshStart = !!_inspectionMetaGpsPending || !!opts.refreshInspectionStart;
+  await syncProjectInspectionMetadata({
+    forceLocation: true,
+    gpsOnly: true,
+    refreshInspectionStart: refreshStart,
+  });
+  _inspectionMetaGpsPending = false;
+  _projectDirty = true;
+  scheduleProjectSaveDebounced();
+}
+window.refreshInspectionMetadataFromGps = refreshInspectionMetadataFromGps;
+
+function deriveObjectActivityTimes() {
+  const stamps = [];
+  const push = (ts) => {
+    if (!ts) return;
+    const t = Date.parse(ts);
+    if (Number.isFinite(t)) stamps.push(t);
+  };
+  S.objects.forEach(o => {
+    push(o.timestamp || o.createdAt);
+    if (o.type === 'field_gps_track') {
+      (o.vertices || o.points || []).forEach(v => push(v.ts || v.timestamp));
+    }
+  });
+  return stamps;
+}
+
+async function resolveInspectionLocationLabel(lat, lon) {
+  if (lat == null || lon == null) return '';
+  if (typeof window.getFieldTrialInspectionContext === 'function') {
+    const ctx = window.getFieldTrialInspectionContext();
+    const loc = [ctx?.locationLine1, ctx?.locationLine2]
+      .filter(v => v && v !== '—' && !/GPS bekleniyor|Waiting for GPS/i.test(v))
+      .join(' · ');
+    if (loc) return loc;
+  }
+  const key = lat.toFixed(4) + ',' + lon.toFixed(4);
+  const now = Date.now();
+  if (_projMetaGeocodeCache.key === key && now - _projMetaGeocodeCache.at < 120000) {
+    return _projMetaGeocodeCache.text;
+  }
+  try {
+    const lang = PA_LANG === 'en' ? 'en' : 'tr';
+    const url = 'https://nominatim.openstreetmap.org/reverse?format=json&lat='
+      + encodeURIComponent(lat) + '&lon=' + encodeURIComponent(lon)
+      + '&zoom=18&addressdetails=1&accept-language=' + lang;
+    const res = await fetch(url, { headers: { Accept: 'application/json' } });
+    if (res.ok) {
+      const data = await res.json();
+      const addr = data.address || {};
+      const line1 = [addr.road, addr.house_number].filter(Boolean).join(' ')
+        || addr.suburb || addr.neighbourhood || addr.town || addr.city || addr.village || '';
+      const line2 = addr.state || addr.county || '';
+      const text = [line1, line2].filter(Boolean).join(' · ') || formatCoord(lat, lon);
+      _projMetaGeocodeCache = { key, at: now, text };
+      return text;
+    }
+  } catch (e) {
+    console.warn('[ProjectMeta] geocode', e);
+  }
+  return formatCoord(lat, lon);
+}
+
+async function syncProjectInspectionMetadata(opts = {}) {
+  if (!FIELD_PROJECT.id) return;
+  if (_inspectionMetaGpsPending && gpsFixUsableForInspectionMeta(_fieldGpsFix)) {
+    opts = {
+      ...opts,
+      forceLocation: true,
+      gpsOnly: true,
+      refreshInspectionStart: opts.refreshInspectionStart !== false,
+    };
+  } else if (_inspectionMetaGpsPending && !opts.forceLocation) {
+    opts = { ...opts, gpsOnly: true };
+  }
+  const md = FIELD_PROJECT.metadata || (FIELD_PROJECT.metadata = {});
+  const now = new Date();
+  const stamps = deriveObjectActivityTimes();
+  if (opts.refreshInspectionStart) {
+    const nowIso = now.toISOString();
+    md.startTime = nowIso;
+    md.inspectionAt = nowIso;
+    md.endTime = nowIso;
+  } else if (!md.startTime) {
+    md.startTime = stamps.length ? new Date(Math.min(...stamps)).toISOString() : now.toISOString();
+  } else if (stamps.length) {
+    const existing = Date.parse(md.startTime);
+    const earliest = Math.min(...stamps);
+    if (Number.isFinite(existing) && earliest < existing) md.startTime = new Date(earliest).toISOString();
+  }
+  if (!opts.refreshInspectionStart) {
+    if (stamps.length) md.endTime = new Date(Math.max(...stamps)).toISOString();
+    else md.endTime = now.toISOString();
+  }
+  md.inspectionAt = md.startTime;
+  const fix = _fieldGpsFix;
+  let lat = null;
+  let lon = null;
+  if (fix && (opts.gpsOnly || opts.forceLocation)) {
+    if (gpsFixUsableForInspectionMeta(fix) || !opts.gpsOnly) {
+      lat = fix.lat;
+      lon = fix.lon;
+    }
+  }
+  if ((lat == null || lon == null) && !opts.gpsOnly) {
+    lat = fix?.lat ?? S.mapCenter?.lat;
+    lon = fix?.lon ?? S.mapCenter?.lon;
+  }
+  if (lat != null && lon != null) {
+    md.centerLat = lat;
+    md.centerLon = lon;
+    if (!md.location || /GPS bekleniyor|Waiting for GPS/i.test(md.location) || opts.forceLocation) {
+      const loc = await resolveInspectionLocationLabel(lat, lon);
+      if (loc) md.location = loc;
+    }
+    if (opts.forceLocation && md.location && !/GPS bekleniyor|Waiting for GPS/i.test(md.location)) {
+      _inspectionMetaGpsPending = false;
+    }
+  } else if (_inspectionMetaGpsPending || /GPS bekleniyor|Waiting for GPS/i.test(md.location || '')) {
+    md.location = inspectionMetaWaitingLabel();
+    delete md.centerLat;
+    delete md.centerLon;
+  }
+}
+
+function boundsForFieldObject(obj) {
+  const b = freshGeoBounds();
+  if (!obj) return b;
+  if (obj.type === 'field_gps_track') return boundsForGpsTrack(obj);
+  if (obj.lat != null && obj.lon != null) {
+    expandBounds(b, obj.lat, obj.lon);
+    return b;
+  }
+  (obj.rings || []).forEach(ring => ring.forEach(c => { if (c.lat != null) expandBounds(b, c.lat, c.lon); }));
+  (obj.vertices || []).forEach(c => {
+    if (c.lat != null) expandBounds(b, c.lat, c.lon);
+    else if (c.x != null && c.y != null) {
+      const g = worldToLatLon(c.x, c.y);
+      expandBounds(b, g.lat, g.lon);
+    }
+  });
+  if (obj.points?.length >= 2 && !obj.vertices?.length) {
+    for (let i = 0; i < obj.points.length; i += 2) {
+      const g = worldToLatLon(obj.points[i], obj.points[i + 1]);
+      expandBounds(b, g.lat, g.lon);
+    }
+  }
+  if (obj.cx != null && obj.cy != null && obj.r != null) {
+    const ring = analysisRegionLatLonRing(obj);
+    if (ring) ring.forEach(c => expandBounds(b, c.lat, c.lon));
+  }
+  if (obj.wgsBounds?.ok) {
+    expandBounds(b, obj.wgsBounds.minLat, obj.wgsBounds.minLon);
+    expandBounds(b, obj.wgsBounds.maxLat, obj.wgsBounds.maxLon);
+  }
+  return b;
+}
+
+function worldBoundsForFieldObject(obj) {
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity, ok = false;
+  const add = (x, y) => {
+    if (!isFinite(x) || !isFinite(y)) return;
+    minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+    minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+    ok = true;
+  };
+  if (!obj) return { minX, minY, maxX, maxY, ok };
+  (obj.vertices || []).forEach(c => { if (c.x != null) add(c.x, c.y); });
+  if (obj.points?.length >= 2) {
+    for (let i = 0; i < obj.points.length; i += 2) add(obj.points[i], obj.points[i + 1]);
+  }
+  if (obj.cx != null && obj.cy != null && obj.r != null) {
+    add(obj.cx - obj.r, obj.cy - obj.r);
+    add(obj.cx + obj.r, obj.cy + obj.r);
+  }
+  return { minX, minY, maxX, maxY, ok };
+}
+
+function centerMapOnFieldObject(obj) {
+  if (!obj) return;
+  const b = boundsForFieldObject(obj);
+  if (b.ok) {
+    const cLat = (b.minLat + b.maxLat) / 2;
+    const cLon = (b.minLon + b.maxLon) / 2;
+    const lat = obj.lat ?? cLat;
+    const lon = obj.lon ?? cLon;
+    const latSpan = Math.abs(b.maxLat - b.minLat);
+    const lonSpan = Math.abs(b.maxLon - b.minLon);
+    if (latSpan < 0.0003 && lonSpan < 0.0003) {
+      if (S.scale < 2) S.scale = Math.min(6, Math.max(S.scale, 2.5));
+      panViewportToLatLon(lat, lon, 1);
+      S.mapCenter = { lat, lon };
+    } else {
+      fitMapToLatLonBounds(b);
+    }
+    scheduleRender();
+    return;
+  }
+  const wb = worldBoundsForFieldObject(obj);
+  if (wb.ok) {
+    fitMapToWorldBounds(wb.minX, wb.minY, wb.maxX, wb.maxY);
+    return;
+  }
+  showHint(t('layer.goMissing'));
+}
+
+function goToSketchFromLayer(objId) {
+  const o = S.objects.find(x => x.id === objId);
+  if (!o) return;
+  setActiveLayer('sketch');
+  S.selectedIds = [o.id];
+  setDeleteButtonVisible(true);
+  updateSelPanel(o);
+  centerMapOnFieldObject(o);
+  buildLayerPanel();
+}
+
+function goToFieldObjectFromLayer(objId) {
+  const o = S.objects.find(x => x.id === objId);
+  if (!o) return;
+  centerMapOnFieldObject(o);
+}
+
+function computeFieldProjectBounds() {
+  const b = freshGeoBounds();
+  S.objects.forEach(o => {
+    if (o.type === 'field_gps_track' && o.vertices?.length) {
+      o.vertices.forEach(v => expandBounds(b, v.lat, v.lon));
+    } else if ((o.type === 'field_photo' || o.type === 'field_note' || o.type === 'field_video') &&
+      o.lat != null && o.lon != null) {
+      expandBounds(b, o.lat, o.lon);
+    }
+  });
+  return b;
+}
+
+async function captureRouteMapSnapshot(scaleFactor) {
+  if (_gpsTrack.points?.length >= 2 && typeof syncGpsTrackObject === 'function') {
+    syncGpsTrackObject();
+  }
+  const saved = {
+    mapCenter: { ...S.mapCenter },
+    scale: S.scale,
+    tx: S.tx,
+    ty: S.ty,
+    basemap: S.basemap,
+  };
+  const b = computeFieldProjectBounds();
+  if (b.ok) fitMapToLatLonBounds(b);
+  scheduleRender();
+  render();
+  await new Promise(r => setTimeout(r, 300));
+  let blob = await captureMapSnapshotOnce(scaleFactor);
+  if (!blob) blob = await captureMapSnapshot(scaleFactor);
+  S.mapCenter = saved.mapCenter;
+  S.scale = saved.scale;
+  S.tx = saved.tx;
+  S.ty = saved.ty;
+  if (S.basemap !== saved.basemap) {
+    S.basemap = saved.basemap;
+    clearBasemapTileCache();
+  }
+  scheduleRender();
+  return blob;
+}
+
+async function updateFieldCtxProject() {
+  const currentEl = document.getElementById('field-ctx-project-current');
+  if (!currentEl) return;
   try {
     let projects = await fetchProjectListSorted();
     if (FIELD_PROJECT.id && !projects.some(p => p.id === FIELD_PROJECT.id)) {
@@ -16855,20 +19064,11 @@ async function updateFieldCtxProject() {
         updatedAt: FIELD_PROJECT.createdAt || new Date().toISOString(),
       }, ...projects];
     }
-    if (label) label.textContent = projects.length > 1 ? t('panel.projects') : t('panel.project');
-    if (!projects.length) {
-      listEl.innerHTML = '';
-      const solo = document.createElement('div');
-      solo.style.cssText = 'font-size:12px;font-weight:600;padding:4px 2px;';
-      solo.textContent = projectDisplayName(FIELD_PROJECT.name);
-      listEl.appendChild(solo);
-      renderFieldProjectReportsList();
-      return;
-    }
-    renderProjectListRows(listEl, projects, { mode: 'panel' });
+    renderFieldProjectPanel(projects);
     renderFieldProjectReportsList();
   } catch (_) {
-    listEl.textContent = projectDisplayName(FIELD_PROJECT.name) || '—';
+    currentEl.textContent = projectDisplayName(FIELD_PROJECT.name) || '—';
+    const label = document.getElementById('field-ctx-project-label');
     if (label) label.textContent = t('panel.project');
   }
 }
@@ -16929,7 +19129,14 @@ function updateFieldRightPanel(obj) {
       ts + '\n' + (obj.lat?.toFixed(5) || '—') + '°, ' + (obj.lon?.toFixed(5) || '—') + '°';
     return;
   }
+  if (obj.type === 'field_video') {
+    if (typeof FieldTrialCapture !== 'undefined') {
+      FieldTrialCapture.showVideoPanel(obj);
+      return;
+    }
+  }
   if (obj.type === 'field_photo') {
+    if (typeof FieldTrialCapture !== 'undefined') FieldTrialCapture.resetPhotoPanelChrome();
     normalizeFieldPhotoObject(obj);
     if (objP) objP.style.display = 'none';
     if (noteP) noteP.style.display = 'none';
@@ -17181,8 +19388,8 @@ function fieldTapSelect(wp, e) {
     return;
   }
   if (S.tool !== 'select') return;
-  if (_gpsTrackReplay.pos) {
-    const w = latLonToWorld(_gpsTrackReplay.pos.lat, _gpsTrackReplay.pos.lon);
+  if (_gpsTrackScrub.pos) {
+    const w = latLonToWorld(_gpsTrackScrub.pos.lat, _gpsTrackScrub.pos.lon);
     if (Math.hypot(wp.x - w.x, wp.y - w.y) < 24 / S.scale) {
       if (e?.clientX != null) showFieldMapContextMenu(e.clientX, e.clientY, wp);
       else showFieldMapContextMenu(window.innerWidth / 2, window.innerHeight / 2, wp);
@@ -17216,7 +19423,7 @@ const S = {
 
   // Pen settings
   color:          '#e53935',
-  strokeWidth:    2.5,
+  strokeWidth:    FIELD_MODE ? FIELD_DEFAULT_STROKE_WIDTH : 2.5,
   opacity:        1,
   lineStyle:      'solid',
   lineDecoration: 'none',
@@ -17777,7 +19984,7 @@ function translateObject(obj, snap, dx, dy) {
     const dLa = g1.lat - g0.lat, dLo = g1.lon - g0.lon;
     obj.rings = snap.rings.map(ring => ring.map(c => ({ lat: c.lat + dLa, lon: c.lon + dLo })));
     obj.holes = (snap.holes || []).map(ring => ring.map(c => ({ lat: c.lat + dLa, lon: c.lon + dLo })));
-  } else if (obj.type === 'field_note' || obj.type === 'field_photo') {
+  } else if (obj.type === 'field_note' || obj.type === 'field_photo' || obj.type === 'field_video') {
     const g0 = worldToLatLon(snap._w0x ?? 0, snap._w0y ?? 0);
     const g1 = worldToLatLon((snap._w0x ?? 0) + dx, (snap._w0y ?? 0) + dy);
     obj.lat = snap.lat + (g1.lat - g0.lat);
@@ -17823,7 +20030,7 @@ function nearVertex(obj, wx, wy) {
 
 function getBoundingCenter(obj) {
   if (obj.type === 'circle' || obj.type === 'analysis_zone') return { x: obj.cx, y: obj.cy };
-  if (obj.type === 'field_note' || obj.type === 'field_photo') {
+  if (obj.type === 'field_note' || obj.type === 'field_photo' || obj.type === 'field_video') {
     const w = latLonToWorld(obj.lat, obj.lon);
     return { x: w.x, y: w.y };
   }
@@ -18691,6 +20898,116 @@ function renderImportObj(obj, sel) {
   ctx.restore();
 }
 
+const FIELD_VIDEO_PIN_SVG = 'assets/field-video-pin.svg?v=1';
+const FIELD_VIDEO_PIN_PNG = 'assets/field-video-pin.png?v=1';
+let _fieldVideoPinSvg = null;
+let _fieldVideoPinPng = null;
+
+function preloadFieldVideoPinIcon() {
+  const onReady = () => { if (typeof scheduleRender === 'function') scheduleRender(); };
+  if (!_fieldVideoPinSvg) {
+    _fieldVideoPinSvg = new Image();
+    _fieldVideoPinSvg.decoding = 'async';
+    _fieldVideoPinSvg.onload = onReady;
+    _fieldVideoPinSvg.src = FIELD_VIDEO_PIN_SVG;
+  }
+  if (!_fieldVideoPinPng) {
+    _fieldVideoPinPng = new Image();
+    _fieldVideoPinPng.decoding = 'async';
+    _fieldVideoPinPng.onload = onReady;
+    _fieldVideoPinPng.src = FIELD_VIDEO_PIN_PNG;
+  }
+}
+preloadFieldVideoPinIcon();
+
+function fieldDockIconDataUrl(svg, color) {
+  const html = String(svg || '').replace(/currentColor/g, color || '#5f6368');
+  return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(html);
+}
+
+function getFieldPhotoPinIconColor() {
+  try {
+    if (document.body.classList.contains('field-trial-ui')) return '#3fa7ff';
+  } catch (_) {}
+  return '#1a73e8';
+}
+
+function getFieldPanoPinIconColor() {
+  try {
+    if (document.body.classList.contains('field-trial-ui')) return '#3fa7ff';
+  } catch (_) {}
+  return '#1a73e8';
+}
+
+let _fieldPhotoPinIcon = null;
+let _fieldPanoPinIcon = null;
+let _fieldPhotoPinIconColor = '';
+let _fieldPanoPinIconColor = '';
+
+function preloadFieldPhotoPinIcon() {
+  if (typeof FieldDockIcons === 'undefined') return;
+  const onReady = () => { if (typeof scheduleRender === 'function') scheduleRender(); };
+  const photoColor = getFieldPhotoPinIconColor();
+  const panoColor = getFieldPanoPinIconColor();
+  if (!_fieldPhotoPinIcon || _fieldPhotoPinIconColor !== photoColor) {
+    _fieldPhotoPinIconColor = photoColor;
+    _fieldPhotoPinIcon = new Image();
+    _fieldPhotoPinIcon.decoding = 'async';
+    _fieldPhotoPinIcon.onload = onReady;
+    _fieldPhotoPinIcon.src = fieldDockIconDataUrl(FieldDockIcons.icons.camera, photoColor);
+  }
+  if (!_fieldPanoPinIcon || _fieldPanoPinIconColor !== panoColor) {
+    _fieldPanoPinIconColor = panoColor;
+    _fieldPanoPinIcon = new Image();
+    _fieldPanoPinIcon.decoding = 'async';
+    _fieldPanoPinIcon.onload = onReady;
+    _fieldPanoPinIcon.src = fieldDockIconDataUrl(FieldDockIcons.icons.globe, panoColor);
+  }
+}
+preloadFieldPhotoPinIcon();
+
+function drawFieldPhotoPinIcon(ctx, cx, cy, size) {
+  preloadFieldPhotoPinIcon();
+  const img = (_fieldPhotoPinIcon?.complete && _fieldPhotoPinIcon.naturalWidth ? _fieldPhotoPinIcon : null);
+  const w = size;
+  const h = size;
+  const x = cx - w / 2;
+  const y = cy - h / 2;
+  if (img?.complete && img.naturalWidth) {
+    ctx.drawImage(img, x, y, w, h);
+    return;
+  }
+  ctx.save();
+  ctx.fillStyle = '#5f6368';
+  ctx.font = `bold ${Math.max(14, size * 0.55)}px Inter,sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('📷', cx, cy);
+  ctx.restore();
+}
+
+function drawFieldVideoPinIcon(ctx, cx, cy, size) {
+  preloadFieldVideoPinIcon();
+  const img = (_fieldVideoPinPng?.complete && _fieldVideoPinPng.naturalWidth)
+    ? _fieldVideoPinPng
+    : (_fieldVideoPinSvg?.complete && _fieldVideoPinSvg.naturalWidth ? _fieldVideoPinSvg : null);
+  const w = size;
+  const h = size;
+  const x = cx - w / 2;
+  const y = cy - h / 2;
+  if (img?.complete && img.naturalWidth) {
+    ctx.drawImage(img, x, y, w, h);
+    return;
+  }
+  ctx.save();
+  ctx.fillStyle = '#5f6368';
+  ctx.font = `bold ${Math.max(12, size * 0.55)}px Inter,sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('▶', cx, cy);
+  ctx.restore();
+}
+
 function drawEarthPhotoMarker(ctx, x, y, scale, selected, obj) {
   const s = 1 / scale;
   const tw = 40 * s;
@@ -18722,7 +21039,10 @@ function drawEarthPhotoMarker(ctx, x, y, scale, selected, obj) {
   const pad = 3 * s;
   const iw = tw - pad * 2;
   const ih = th - pad * 2 - (obj.title && scale > 0.2 ? 8 * s : 0);
-  if (obj._thumbImg && obj._thumbImg.complete && obj._thumbImg.naturalWidth) {
+  const isVideoPin = obj.type === 'field_video';
+  const isPhotoPin = obj.type === 'field_photo';
+  const useMapPinIcon = isVideoPin || isPhotoPin;
+  if (!useMapPinIcon && obj._thumbImg && obj._thumbImg.complete && obj._thumbImg.naturalWidth) {
     ctx.save();
     ctx.beginPath();
     ctx.rect(tx + pad, ty + pad, iw, ih);
@@ -18732,13 +21052,13 @@ function drawEarthPhotoMarker(ctx, x, y, scale, selected, obj) {
   } else {
     ctx.fillStyle = '#e8eaed';
     ctx.fillRect(tx + pad, ty + pad, iw, ih);
-    ctx.fillStyle = '#5f6368';
-    ctx.font = `bold ${Math.max(14, 18 * s)}px Inter,sans-serif`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText('📷', x, ty + pad + ih / 2);
+    if (isVideoPin) {
+      drawFieldVideoPinIcon(ctx, x, ty + pad + ih / 2, Math.min(iw, ih) * 1.64);
+    } else if (isPhotoPin) {
+      drawFieldPhotoPinIcon(ctx, x, ty + pad + ih / 2, Math.min(iw, ih) * 1.64, !!obj.isPanorama);
+    }
   }
-  if (obj.photoNum != null && scale > 0.15) {
+  if ((obj.photoNum != null || obj.videoNum != null) && scale > 0.15) {
     ctx.fillStyle = selected ? '#E53935' : '#1a73e8';
     ctx.beginPath();
     ctx.arc(tx + tw - 6 * s, ty + 6 * s, 7 * s, 0, Math.PI * 2);
@@ -18747,9 +21067,9 @@ function drawEarthPhotoMarker(ctx, x, y, scale, selected, obj) {
     ctx.font = `bold ${Math.max(8, 9 * s)}px Inter,sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(String(obj.photoNum), tx + tw - 6 * s, ty + 6 * s);
+    ctx.fillText(String(obj.photoNum != null ? obj.photoNum : obj.videoNum), tx + tw - 6 * s, ty + 6 * s);
   }
-  if (obj.hasVoice) {
+  if (obj.hasVoice && !isVideoPin) {
     ctx.fillStyle = '#e74c3c';
     ctx.beginPath();
     ctx.arc(tx + 8 * s, ty + 8 * s, 5 * s, 0, Math.PI * 2);
@@ -18785,17 +21105,21 @@ function renderFieldSpatialObj(obj, sel) {
     if (!obj._thumbReady) prefetchPhotoThumb(obj);
     const isSel = sel || S.selectedIds.includes(obj.id);
     drawEarthPhotoMarker(ctx, w.x, w.y, S.scale, isSel, obj);
+  } else if (obj.type === 'field_video') {
+    if (!obj._thumbReady) prefetchVideoThumb(obj);
+    const isSel = sel || S.selectedIds.includes(obj.id);
+    drawEarthPhotoMarker(ctx, w.x, w.y, S.scale, isSel, obj);
   }
 }
 
 function renderObjFull(obj, sel) {
-  if (obj.type === 'field_note' || obj.type === 'field_photo') {
+  if (obj.type === 'field_note' || obj.type === 'field_photo' || obj.type === 'field_video') {
     renderFieldSpatialObj(obj, sel);
     return;
   }
   if (obj.type === 'field_gps_track') {
     const verts = obj.vertices || [];
-    const replaying = _gpsTrackReplay.objId === obj.id && _gpsTrackReplay.pos;
+    const trackScrubbing = _gpsTrackScrub.objId === obj.id && _gpsTrackScrub.pos;
     const isLiveObj = _gpsTrack.objId === obj.id && (_gpsTrack.state === 'recording' || _gpsTrack.state === 'paused');
     const liveRecording = isLiveObj && _gpsTrack.state === 'recording';
     const disp = liveRecording ? getGpsLiveRouteTip() : null;
@@ -18806,8 +21130,8 @@ function renderObjFull(obj, sel) {
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     ctx.globalAlpha = obj.opacity ?? 0.92;
-    ctx.strokeStyle = replaying ? '#27ae60' : (isLiveObj ? '#0d47a1' : (obj.color || '#1565c0'));
-    ctx.lineWidth = replaying ? (obj.strokeWidth || 3) + 1 : (isLiveObj ? (obj.strokeWidth || 3) + 0.5 : (obj.strokeWidth || 3));
+    ctx.strokeStyle = trackScrubbing ? '#27ae60' : (isLiveObj ? '#0d47a1' : (obj.color || '#1565c0'));
+    ctx.lineWidth = trackScrubbing ? (obj.strokeWidth || 3) + 1 : (isLiveObj ? (obj.strokeWidth || 3) + 0.5 : (obj.strokeWidth || 3));
     if (!isLiveObj) ctx.setLineDash([8 / S.scale, 6 / S.scale]);
     const w0 = latLonToWorld(drawVerts[0].lat, drawVerts[0].lon);
     ctx.beginPath();
@@ -18883,7 +21207,7 @@ function renderVertexHandles(pts, isEndpointsOnly) {
 
 function renderObj(obj, sel) {
   if (!obj.visible) return;
-  if (obj.type === 'field_note' || obj.type === 'field_photo') {
+  if (obj.type === 'field_note' || obj.type === 'field_photo' || obj.type === 'field_video') {
     renderFieldSpatialObj(obj, sel);
     return;
   }
@@ -19915,10 +22239,14 @@ function togglePaftaGrid() {
 /** Pan viewport so a lat/lon stays under the map view center (does not move geo anchor). */
 /** UI zoom label is Math.round(S.scale * 100) + '%' — 0.8 → 80%. */
 const FIELD_LOCATE_TARGET_SCALE = 0.8;
+/** Konum araması: cadde/sokak bağlamı görünsün — canlı konumdan biraz yakın, bina düzeyinden uzak. */
+const FIELD_SEARCH_POINT_SCALE = 2;
+const FIELD_SEARCH_MIN_SCALE = 1.3;
+const FIELD_SEARCH_MAX_SCALE = 2.5;
+const FIELD_SEARCH_BBOX_MAX_SPAN = 0.012;
 
-function zoomMapToFieldLiveLocation(lat, lon) {
+function applyMapViewportToLatLonScale(lat, lon, targetScale) {
   if (lat == null || lon == null || !isFinite(lat) || !isFinite(lon)) return;
-  const targetScale = FIELD_LOCATE_TARGET_SCALE;
   const w = latLonToWorld(lat, lon);
   const topBar = getTopBarH();
   const dock = FIELD_MODE ? getFieldDockH() : 0;
@@ -19930,6 +22258,43 @@ function zoomMapToFieldLiveLocation(lat, lon) {
   S.ty = cy - w.y * S.scale;
   _basemapZoomState = { z: -1, ideal: -1 };
   scheduleRender();
+}
+
+function boundsFromNominatimItem(item) {
+  const bb = item && item.boundingbox;
+  if (!bb || bb.length < 4) return { ok: false };
+  const minLat = parseFloat(bb[0]);
+  const maxLat = parseFloat(bb[1]);
+  const minLon = parseFloat(bb[2]);
+  const maxLon = parseFloat(bb[3]);
+  if (![minLat, maxLat, minLon, maxLon].every(isFinite)) return { ok: false };
+  return { minLat, maxLat, minLon, maxLon, ok: true };
+}
+
+function zoomMapToSearchLocation(lat, lon, item) {
+  pauseLiveMapFollow();
+  if (!FIELD_MODE) setGeoAnchor(lat, lon);
+  else if (!fieldDrawingSessionActive()) S.mapCenter = { lat, lon };
+  const bb = boundsFromNominatimItem(item);
+  if (bb.ok) {
+    const latSpan = Math.abs(bb.maxLat - bb.minLat);
+    const lonSpan = Math.abs(bb.maxLon - bb.minLon);
+    const maxSpan = Math.max(latSpan, lonSpan);
+    if (maxSpan > 1e-7 && maxSpan <= FIELD_SEARCH_BBOX_MAX_SPAN) {
+      fitMapToLatLonBounds(bb);
+      let targetScale = S.scale;
+      if (targetScale > FIELD_SEARCH_MAX_SCALE) targetScale = FIELD_SEARCH_MAX_SCALE;
+      else if (targetScale < FIELD_SEARCH_MIN_SCALE) targetScale = FIELD_SEARCH_POINT_SCALE;
+      applyMapViewportToLatLonScale(lat, lon, targetScale);
+      return;
+    }
+  }
+  applyMapViewportToLatLonScale(lat, lon, FIELD_SEARCH_POINT_SCALE);
+}
+
+function zoomMapToFieldLiveLocation(lat, lon) {
+  if (lat == null || lon == null || !isFinite(lat) || !isFinite(lon)) return;
+  applyMapViewportToLatLonScale(lat, lon, FIELD_LOCATE_TARGET_SCALE);
 }
 
 function panViewportToLatLon(lat, lon, alpha) {
@@ -20328,11 +22693,11 @@ function render(coordOpts) {
     ctx.restore();
   }
   renderGpsGuidance();
-  if (_gpsTrackReplay.pos) {
+  if (_gpsTrackScrub.pos) {
     ctx.save();
     ctx.translate(S.tx, S.ty);
     ctx.scale(S.scale, S.scale);
-    const w = latLonToWorld(_gpsTrackReplay.pos.lat, _gpsTrackReplay.pos.lon);
+    const w = latLonToWorld(_gpsTrackScrub.pos.lat, _gpsTrackScrub.pos.lon);
     const r = Math.max(8 / S.scale, 10);
     ctx.fillStyle = 'rgba(39,174,96,0.28)';
     ctx.beginPath();
@@ -20471,6 +22836,16 @@ function hitTest(obj, wx, wy) {
     return Math.hypot(wx - w.x, wy - headY) <= Math.max(14, 20 * pad) / S.scale;
   }
   if (obj.type === 'field_photo') {
+    const w = latLonToWorld(obj.lat, obj.lon);
+    const pad = fieldTouchHitSlop();
+    const s = (1 / S.scale) * pad;
+    const tw = 36 * s;
+    const th = 28 * s;
+    const tx = w.x - tw / 2;
+    const ty = w.y - th - 6 * s;
+    return wx >= tx - 4 * s && wx <= tx + tw + 4 * s && wy >= ty - 4 * s && wy <= w.y + 4 * s;
+  }
+  if (obj.type === 'field_video') {
     const w = latLonToWorld(obj.lat, obj.lon);
     const pad = fieldTouchHitSlop();
     const s = (1 / S.scale) * pad;
@@ -21050,7 +23425,7 @@ function onMouseDown(e) {
         return hitTest(o, p.x, p.y);
       });
       if (selObj) {
-        if (FIELD_MODE && (selObj.type === 'field_note' || selObj.type === 'field_photo')) {
+        if (FIELD_MODE && (selObj.type === 'field_note' || selObj.type === 'field_photo' || selObj.type === 'field_video')) {
           showFieldObservationPopup(selObj);
           scheduleRender();
           return;
@@ -21084,7 +23459,7 @@ function onMouseDown(e) {
     const selObj = found ? S.objects.find(o => o.id === found) : null;
     updateSelPanel(selObj);
     updateFieldAnalysisActions(selObj);
-    if (selObj?.type === 'field_note' || selObj?.type === 'field_photo') {
+    if (selObj?.type === 'field_note' || selObj?.type === 'field_photo' || selObj?.type === 'field_video') {
       showFieldObservationPopup(selObj);
     } else {
       closeNotePopup();
@@ -21770,6 +24145,77 @@ function showHint(msg, ms) {
   clearTimeout(el._t); el._t=setTimeout(()=>el.style.display='none', ms || 2500);
 }
 
+let _fieldConfirmResolve = null;
+
+function ensureFieldConfirmOverlay() {
+  let el = document.getElementById('field-confirm-overlay');
+  if (el) return el;
+  el = document.createElement('div');
+  el.id = 'field-confirm-overlay';
+  el.setAttribute('aria-hidden', 'true');
+  el.innerHTML =
+    '<div class="field-confirm-panel" role="dialog" aria-modal="true" aria-labelledby="field-confirm-title" onclick="event.stopPropagation()">' +
+      '<h2 id="field-confirm-title" class="field-confirm-title"></h2>' +
+      '<p id="field-confirm-msg" class="field-confirm-msg"></p>' +
+      '<div class="field-confirm-actions">' +
+        '<button type="button" id="field-confirm-cancel" class="field-confirm-btn"></button>' +
+        '<button type="button" id="field-confirm-ok" class="field-confirm-btn primary"></button>' +
+      '</div>' +
+    '</div>';
+  document.body.appendChild(el);
+  el.addEventListener('click', () => dismissFieldConfirm(false));
+  document.getElementById('field-confirm-cancel')?.addEventListener('click', () => dismissFieldConfirm(false));
+  document.getElementById('field-confirm-ok')?.addEventListener('click', () => dismissFieldConfirm(true));
+  if (!document.body.dataset.fieldConfirmEsc) {
+    document.body.dataset.fieldConfirmEsc = '1';
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape' && _fieldConfirmResolve) dismissFieldConfirm(false);
+    });
+  }
+  return el;
+}
+
+function dismissFieldConfirm(ok) {
+  const el = document.getElementById('field-confirm-overlay');
+  if (el) {
+    el.style.display = 'none';
+    el.setAttribute('aria-hidden', 'true');
+  }
+  document.body.classList.remove('field-confirm-open');
+  const resolve = _fieldConfirmResolve;
+  _fieldConfirmResolve = null;
+  if (resolve) resolve(!!ok);
+}
+
+function showFieldConfirmDialog(opts) {
+  opts = opts || {};
+  return new Promise(resolve => {
+    const el = ensureFieldConfirmOverlay();
+    _fieldConfirmResolve = resolve;
+    const title = document.getElementById('field-confirm-title');
+    const msg = document.getElementById('field-confirm-msg');
+    const cancel = document.getElementById('field-confirm-cancel');
+    const okBtn = document.getElementById('field-confirm-ok');
+    if (title) title.textContent = opts.title || t('common.confirm');
+    if (msg) {
+      msg.textContent = opts.message || '';
+      msg.hidden = !opts.message;
+    }
+    if (cancel) cancel.textContent = opts.cancelText || t('common.cancel');
+    if (okBtn) {
+      okBtn.textContent = opts.confirmText || t('common.confirm');
+      okBtn.classList.toggle('danger', !!opts.danger);
+      okBtn.classList.toggle('primary', !opts.danger);
+    }
+    el.style.display = 'flex';
+    el.setAttribute('aria-hidden', 'false');
+    document.body.classList.add('field-confirm-open');
+    if (typeof window.fieldUiRaise === 'function') window.fieldUiRaise('field-confirm-overlay');
+    setTimeout(() => okBtn?.focus(), 40);
+  });
+}
+window.showFieldConfirmDialog = showFieldConfirmDialog;
+
 // ─────────────────────────────────────────────────────────────
 // COLLAPSIBLE SECTIONS
 // ─────────────────────────────────────────────────────────────
@@ -22172,7 +24618,7 @@ function buildCircleStyles() {
 const TYPE_LABELS = {
   import_polygon:'İçe Aktarılan Alan', import_polyline:'İçe Aktarılan Ölçüm', import_point:'İçe Aktarılan Nokta',
   import_text:'İçe Aktarılan Etiket',
-  field_note:'Saha Notu', field_photo:'Fotoğraf', field_gps_track:'GPS Rotası',
+  field_note:'Saha Notu', field_photo:'Fotoğraf', field_video:'Video Not', field_gps_track:'GPS Rotası',
   point:'Nokta', polyline:'Polyline', freedraw:'Serbest Çizim', line:'Çizgi', arrow:'Ok', bezier:'Bezier Eğrisi',
   polygon:'Poligon', zone:'Dikdörtgen', circle:'Daire',
   analysis_zone:'Analiz Zonu', text:'Metin',
@@ -22418,6 +24864,22 @@ function showLayerListDeleteConfirm(item, wrap, trashBtn, onDelete) {
   _activeLayerDelConfirm = { wrap, trash: trashBtn, item };
 }
 
+function appendLayerListGoButton(item, onGo) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'ln-go lyr-btn lyr-btn-go';
+  btn.title = t('layer.go');
+  btn.setAttribute('aria-label', t('layer.go'));
+  btn.textContent = PA_LANG === 'tr' ? 'Git' : 'Go';
+  btn.onclick = ev => {
+    ev.stopPropagation();
+    onGo();
+  };
+  const delWrap = item.querySelector('.ln-del-wrap');
+  if (delWrap) item.insertBefore(btn, delWrap);
+  else item.appendChild(btn);
+}
+
 function appendLayerListDeleteButton(item, onDelete) {
   const wrap = document.createElement('div');
   wrap.className = 'ln-del-wrap';
@@ -22485,7 +24947,7 @@ function fieldSketchPanelLabel(obj) {
 function getFieldSketchObjectsForPanel() {
   return S.objects.filter(o => {
     if (!o || o._import || o._planOverlay) return false;
-    if (['field_photo', 'field_note', 'field_gps_track', 'georef_image'].includes(o.type)) return false;
+    if (['field_photo', 'field_video', 'field_note', 'field_gps_track', 'georef_image'].includes(o.type)) return false;
     return (o.layerId || 'sketch') === 'sketch';
   });
 }
@@ -22523,7 +24985,7 @@ function fieldLayerSublistCount(layerId) {
   if (!FIELD_MODE) return 0;
   if (layerId === 'sketch') return getFieldSketchObjectsForPanel().length;
   if (layerId === 'notes') return getFieldNotesSorted().length;
-  if (layerId === FIELD_PHOTOS_LAYER) return getFieldPhotosSorted().length;
+  if (layerId === FIELD_PHOTOS_LAYER) return getFieldPhotosLayerItems().length;
   if (layerId === FIELD_GPS_LAYER) return getFieldGpsTracksSorted().length;
   if (layerId === 'imported') return getFieldImportPanelEntries().length;
   return 0;
@@ -22549,7 +25011,7 @@ function ensureLayerPanelExpandedForSelection() {
   if (!obj) return;
   if (obj.type === 'point') _layerPanelExpanded.add('sketch');
   else if (obj.type === 'field_note') _layerPanelExpanded.add('notes');
-  else if (obj.type === 'field_photo') _layerPanelExpanded.add(FIELD_PHOTOS_LAYER);
+  else if (obj.type === 'field_photo' || obj.type === 'field_video') _layerPanelExpanded.add(FIELD_PHOTOS_LAYER);
   else if (obj.type === 'field_gps_track') _layerPanelExpanded.add(FIELD_GPS_LAYER);
   else if (obj._import) {
     _layerPanelExpanded.add('imported');
@@ -22614,7 +25076,7 @@ function buildLayerPanel() {
     if (FIELD_MODE && layer.id === 'notes') {
       cnt = S.objects.filter(o => o.type === 'field_note').length;
     } else if (FIELD_MODE && layer.id === FIELD_PHOTOS_LAYER) {
-      cnt = S.objects.filter(o => o.type === 'field_photo').length;
+      cnt = getFieldPhotosLayerItems().length;
     } else if (FIELD_MODE && layer.id === FIELD_GPS_LAYER) {
       cnt = getFieldGpsTracksSorted().length;
     } else if (FIELD_MODE && layer.id === 'imported') {
@@ -22668,7 +25130,7 @@ function buildLayerPanel() {
           item.innerHTML = '<span class="ln-num">#' + (idx + 1) + '</span><span class="ln-text">' +
             escapeHtml(preview.slice(0, 80)) + '</span>';
           item.onclick = ev => {
-            if (ev.target.closest('.ln-del-wrap')) return;
+            if (ev.target.closest('.ln-del-wrap') || ev.target.closest('.ln-go')) return;
             setActiveLayer('sketch');
             S.selectedIds = [o.id];
             setDeleteButtonVisible(true);
@@ -22676,6 +25138,7 @@ function buildLayerPanel() {
             buildLayerPanel();
             scheduleRender();
           };
+          appendLayerListGoButton(item, () => goToSketchFromLayer(o.id));
           appendLayerListDeleteButton(item, ev => deleteFieldSketchObjectById(o.id, ev));
           slist.appendChild(item);
         });
@@ -22694,7 +25157,8 @@ function buildLayerPanel() {
           const preview = getNoteText(n) || (noteHasHandwriting(n) ? 'El yazısı' : 'Not');
           item.innerHTML = '<span class="ln-num">#' + (n.noteNum || '?') + '</span><span class="ln-text">' +
             escapeHtml(preview.slice(0, 80)) + '</span>';
-          item.onclick = ev => { if (ev.target.closest('.ln-del-wrap')) return; selectNoteFromLayer(n.id); };
+          item.onclick = ev => { if (ev.target.closest('.ln-del-wrap') || ev.target.closest('.ln-go')) return; selectNoteFromLayer(n.id); };
+          appendLayerListGoButton(item, () => selectNoteFromLayer(n.id));
           appendLayerListDeleteButton(item, ev => deleteFieldNoteFromLayer(n.id, ev));
           list.appendChild(item);
         });
@@ -22703,17 +25167,23 @@ function buildLayerPanel() {
     }
 
     if (FIELD_MODE && layer.id === FIELD_PHOTOS_LAYER && subExpanded) {
-      const photos = getFieldPhotosSorted();
+      const photos = getFieldPhotosLayerItems();
       if (photos.length) {
         const list = document.createElement('div');
         list.className = 'layer-photos-list';
         photos.forEach(p => {
           const item = document.createElement('div');
           item.className = 'layer-photo-item layer-note-item' + (S.selectedIds.includes(p.id) ? ' active' : '');
-          const preview = (p.description || p.title || p.caption || '').trim() || t('type.field_photo');
-          item.innerHTML = '<span class="ln-num">#' + (p.photoNum || '?') + '</span><span class="ln-text">' +
-            escapeHtml(preview.slice(0, 80)) + (p.hasVoice ? ' 🎤' : '') + '</span>';
-          item.onclick = ev => { if (ev.target.closest('.ln-del-wrap')) return; selectPhotoFromLayer(p.id); };
+          const isVideo = p.type === 'field_video';
+          const preview = isVideo
+            ? (p.title || t('type.field_video'))
+            : ((p.description || p.title || p.caption || '').trim() || t('type.field_photo'));
+          const num = p.photoNum || p.videoNum || '?';
+          const badge = isVideo ? '' : (p.hasVoice ? ' 🎤' : '');
+          item.innerHTML = '<span class="ln-num">#' + num + '</span><span class="ln-text">' +
+            escapeHtml(preview.slice(0, 80)) + badge + '</span>';
+          item.onclick = ev => { if (ev.target.closest('.ln-del-wrap') || ev.target.closest('.ln-go')) return; selectPhotoFromLayer(p.id); };
+          appendLayerListGoButton(item, () => selectPhotoFromLayer(p.id));
           appendLayerListDeleteButton(item, ev => deleteFieldPhotoFromLayer(p.id, ev));
           list.appendChild(item);
         });
@@ -22733,9 +25203,10 @@ function buildLayerPanel() {
           const preview = gpsTrackPanelLabel(tr);
           item.innerHTML = '<span class="ln-num">#' + (tr.trackNum || '?') + '</span><span class="ln-text">' +
             escapeHtml(preview.slice(0, 80)) + '</span>' +
-            '<button type="button" class="ln-replay-btn" title="' + (PA_LANG === 'tr' ? 'Rota oynat' : 'Play track') + '">▶</button>';
-          item.querySelector('.ln-replay-btn').onclick = ev => { ev.stopPropagation(); playGpsTrackReplay(tr.id); };
-          item.onclick = ev => { if (ev.target.closest('.ln-del-wrap') || ev.target.closest('.ln-replay-btn')) return; selectGpsTrackFromLayer(tr.id); };
+            '<button type="button" class="ln-playback-btn" title="' + (PA_LANG === 'tr' ? 'Rota oynat' : 'Play track') + '">▶</button>';
+          item.querySelector('.ln-playback-btn').onclick = ev => { ev.stopPropagation(); playGpsTrackScrub(tr.id); };
+          item.onclick = ev => { if (ev.target.closest('.ln-del-wrap') || ev.target.closest('.ln-go') || ev.target.closest('.ln-playback-btn')) return; selectGpsTrackFromLayer(tr.id); };
+          appendLayerListGoButton(item, () => selectGpsTrackFromLayer(tr.id));
           appendLayerListDeleteButton(item, ev => deleteFieldGpsTrackFromLayer(tr.id, ev));
           list.appendChild(item);
         });
@@ -22759,10 +25230,14 @@ function buildLayerPanel() {
             escapeHtml(preview.slice(0, 80)) +
             '<small>' + t('layer.geom', { n: entry.geomN }) + tag + '</small></span>';
           item.onclick = ev => {
-            if (ev.target.closest('.ln-del-wrap')) return;
+            if (ev.target.closest('.ln-del-wrap') || ev.target.closest('.ln-go')) return;
             if (entry.overlay) openPlanOverlayPanel(imp.id);
             else selectImportLayerFromPanel(imp.id);
           };
+          appendLayerListGoButton(item, () => {
+            if (entry.overlay) openPlanOverlayPanel(imp.id);
+            else selectImportLayerFromPanel(imp.id);
+          });
           if (!entry.overlay) appendLayerListDeleteButton(item, ev => deleteImportLayerFromPanel(imp.id, ev));
           list.appendChild(item);
         });
@@ -23715,8 +26190,7 @@ async function searchLocation() {
       div.onclick = () => {
         const lat = parseFloat(item.lat);
         const lon = parseFloat(item.lon);
-        pauseLiveMapFollow();
-        setMapCenter(lat, lon);
+        zoomMapToSearchLocation(lat, lon, item);
         if (S.basemap === 'none') { S.basemap='osm'; document.getElementById('btn-osm').classList.add('active'); }
         hideLocResults();
         showHint(`📍 ${item.display_name.split(',')[0]}`, 3200);
@@ -23754,13 +26228,8 @@ function toggleLeftPanel() {
 
 function toggleRightPanel() {
   const panel = document.getElementById('right-panel');
-  const btn = document.getElementById('right-toggle');
-  const collapsed = panel.style.display === 'none';
-  panel.style.display = collapsed ? 'block' : 'none';
-  btn.textContent = collapsed ? '▶' : '◀';
-  document.body.classList.toggle('field-panel-right', collapsed);
-  document.body.classList.toggle('field-panel-right-hidden', !collapsed);
-  resizeCanvas();
+  if (!panel) return;
+  setRightPanelCollapsed(panel.style.display !== 'none');
 }
 
 // Draggable pafta manager
@@ -23849,6 +26318,8 @@ else {
 }
 if (FIELD_MODE) initGpsFieldHud();
 if (typeof FieldPermissions !== 'undefined') FieldPermissions.init();
+if (typeof FieldProjectDetails !== 'undefined') FieldProjectDetails.init();
+if (typeof FieldSettingsHub !== 'undefined') FieldSettingsHub.init();
 if (typeof PlanAISecurity !== 'undefined') PlanAISecurity.init().catch(() => {});
 else if (typeof DeviceSecurity !== 'undefined') DeviceSecurity.init().catch(() => {});
 if (GPS_TEST_BUILD && !(typeof PlanAISecurity !== 'undefined' ? PlanAISecurity.isSecureModeActive()
