@@ -18,11 +18,13 @@
 <meta http-equiv="Pragma" content="no-cache">
 <meta http-equiv="Expires" content="0">
 <title>PlanAI Field — Deneme Arayüz</title>
+<script>window.FIELD_TRIAL_AI_ENABLED = true;</script>
 <link rel="manifest" href="manifest.json">
 <link rel="icon" href="assets/favicon.png" type="image/png">
 <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
 <link rel="stylesheet" href="css/app.css?v=2.0.2">
 <link rel="stylesheet" href="css/field-trial-shell.css?v=1.7.2">
+<link rel="stylesheet" href="css/field-trial-ai.css?v=1.0.0">
 <script src="libs/jszip.min.js"></script>
 <script src="libs/exif.min.js"></script>
 <script src="libs/proj4.js"></script>
@@ -463,6 +465,30 @@
       <button type="button" class="note-pin-cancel" onclick="cancelFieldNotePinMode()">✕ İptal</button>
     </div>
     <div id="trial-locate-coach" class="trial-locate-coach" data-i18n-html="trial.locateCoach" aria-live="polite" hidden>Canlı konumunuzu görmek için <strong>sağdaki bu butona</strong> dokunun.</div>
+
+    <button type="button" id="field-ai-fab" title="AI saha notu" aria-label="AI saha notu">
+      <span>AI</span>
+    </button>
+
+    <div id="field-ai-sheet" hidden aria-hidden="true" role="dialog" aria-labelledby="field-ai-sheet-title">
+      <div id="field-ai-sheet-backdrop" aria-hidden="true"></div>
+      <div class="field-ai-sheet-card">
+        <div class="field-ai-sheet-head">
+          <div>
+            <h3 id="field-ai-sheet-title">AI Saha Notu</h3>
+            <p>Konuşun veya yazın — GPS konumuna kaydedilir.</p>
+          </div>
+          <button type="button" id="field-ai-sheet-close" aria-label="Kapat">✕</button>
+        </div>
+        <textarea id="field-ai-note-input" placeholder="Örn: Kuzey cephede drenaj tıkanmış, su birikintisi var…"></textarea>
+        <p id="field-ai-note-status" aria-live="polite"></p>
+        <div class="field-ai-sheet-actions">
+          <button type="button" id="field-ai-note-dictate">🎤 Dikte</button>
+          <button type="button" id="field-ai-note-save">Kaydet</button>
+        </div>
+      </div>
+    </div>
+
     <div id="map-float-controls">
       <button type="button" id="btn-map-locate" class="trial-locate-btn" onclick="mapControlLocate()" data-i18n-title="trial.locateBtn" data-i18n-aria="trial.locateBtn" title="Canlı konum" aria-label="Canlı konum">
         <span class="trial-locate-led" aria-hidden="true"></span>
@@ -634,8 +660,11 @@
             <button type="button" id="pdet-btn-archive" class="proj-btn" data-i18n="phub.archive">Arşivle</button>
             <button type="button" id="pdet-btn-delete" class="proj-btn danger" data-i18n="project.delete">Sil</button>
           </section>
-          <section class="pdet-block pdet-ai" hidden aria-hidden="true" data-cloud-reserved="ai">
-            <h3>AI</h3>
+          <section class="pdet-block pdet-ai" id="pdet-ai-block" aria-hidden="true" hidden>
+            <h3>AI Saha Asistanı</h3>
+            <p class="pdet-ai-intro">Konuşarak not ekleyin; inceleme bitince tek dokunuşla özet ve rapor üretin.</p>
+            <button type="button" id="pdet-btn-ai-summary" class="proj-btn">AI Saha Özeti Oluştur</button>
+            <div id="field-ai-summary" class="field-ai-summary" aria-live="polite"></div>
           </section>
         </div>
       </div>
@@ -1644,5 +1673,7 @@ window.pdfjsLib = pdfjs;
 <script src="js/mobile/PanoCaptureEngine.js?v=2.0.0"></script>
 <script src="js/mobile/FieldTrialCapture.js?v=2.0.0"></script>
 <script src="js/ui/FieldTrialShell.js?v=2.0.1"></script>
+<script src="js/ai/FieldInspectionAi.js?v=1.0.0"></script>
+<script src="js/ui/FieldTrialAiShell.js?v=1.0.0"></script>
 </body>
 </html>
