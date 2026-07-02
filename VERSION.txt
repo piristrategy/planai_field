@@ -1,11 +1,12 @@
-﻿PlanAI Field web snapshot
-Created: 2026-06-25 15:22:37
-Label: snapshot-pre-phase1-ui-20260625-1522
-app.js cache: v1.1.57
+﻿PlanAI Field web release marker
+Updated: 2026-07-02
+Stable label: v2.0.2-pre-ai
+app.js cache: v2.0.2
 Source: D:\planai\field
-Note: Before Phase 1 UI contract implementation
+Snapshot: yedek\snapshot-v2.0.2-pre-ai-20260702
 
-Restore (from field root):
-  Copy-Item -Recurse -Force yedek\snapshot-pre-phase1-ui-20260625-1522\* .
-  Remove <base href="/demo/"> from index.html for local file:// testing
+Production entry: index.html
+Trial / AI experiments: index-trial.html
 
+Restore snapshot (from field root):
+  Copy-Item -Recurse -Force yedek\snapshot-v2.0.2-pre-ai-20260702\* .
