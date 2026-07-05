@@ -7,10 +7,20 @@ const FieldInspectionAi = (function () {
   const THEME_RULES = [
     { id: 'drainage', tr: 'Drenaj / su', en: 'Drainage / water', re: /drenaj|su birik|birikinti|rutubet|moisture|drain|flood|sel/i },
     { id: 'structural', tr: 'Yapısal', en: 'Structural', re: /çatlak|hasar|çök|collapse|crack|damage|struct/i },
-    { id: 'access', tr: 'Erişim', en: 'Access', re: /yol|erişim|kapı|geçiş|access|road|path/i },
+    { id: 'access', tr: 'Erişim / yol', en: 'Access / road', re: /yol|erişim|kapı|geçiş|şerit|cadde|sokak|access|road|path|lane/i },
     { id: 'vegetation', tr: 'Vejetasyon', en: 'Vegetation', re: /bitki|ağaç|çalı|ot|vegetation|tree|weed/i },
+    { id: 'forest', tr: 'Orman / ağaçlık', en: 'Forest / woodland', re: /orman|ağaçlık|fundalık|çalılık|koru|woodland|forest|tree\s*cover/i },
+    { id: 'agriculture', tr: 'Tarım alanı', en: 'Agricultural land', re: /tarım|ekili|hububat|buğday|arpa|çayır|mera|zeytinlik|bağ|crop|farmland|agricult/i },
     { id: 'safety', tr: 'İş güvenliği', en: 'Safety', re: /güvenlik|tehlike|risk|safety|hazard/i },
+    { id: 'terrain', tr: 'Arazi / eğim', en: 'Terrain / slope', re: /eğim|rampa|teras|yükseklik|yamaç|diklik|slope|gradient|elevation|inclin/i },
   ];
+
+  const FILLER_RE = /\b(şey|işte|galiba|herhalde|falan|filan|yani|ee+|aa+|ıı+|um+|uh+|hmm+)\b/gi;
+  const DIRECTION_RE = /^(kuzey(?:doğu|batı)?|güney(?:doğu|batı)?|doğu|batı)\s*(cephe|taraf|yan|bölge)?[:\s—-]*/i;
+  const COACH_COOLDOWN_MS = 120000;
+  const COACH_THEME_COOLDOWN_MS = 900000;
+  let _lastCoachTs = 0;
+  const _dismissedCoachIds = new Map();
 
   function tr() {
     return (typeof PA_LANG !== 'undefined' && PA_LANG === 'tr');
@@ -44,9 +54,13 @@ const FieldInspectionAi = (function () {
     const voice = data.voiceNotes || [];
     const events = [];
     notes.forEach(n => {
+      const text = n.text || n.textNote || '';
+      const aiObs = n.captureMode === 'ai_observation' || n.captureMode === 'voice_quick';
       events.push({
-        kind: 'note', text: n.text || n.textNote || '', ts: n.timestamp,
-        lat: n.lat, lon: n.lon, severity: noteSeverity(n.text || n.textNote),
+        kind: aiObs ? 'aiObs' : 'note', text, ts: n.timestamp,
+        lat: n.lat, lon: n.lon,
+        severity: n.aiSeverity || noteSeverity(text),
+        captureMode: n.captureMode || '',
       });
     });
     photos.forEach(p => {
@@ -200,8 +214,8 @@ const FieldInspectionAi = (function () {
       id: 'f' + i,
       severity: ev.severity,
       title: (tr()
-        ? { note: 'Saha notu', photo: 'Fotoğraf', audio: 'Sesli not', videoNote: 'Video not' }[ev.kind]
-        : { note: 'Field note', photo: 'Photo', audio: 'Voice note', videoNote: 'Video note' }[ev.kind]) || 'Kayıt',
+        ? { note: 'Saha notu', aiObs: 'AI gözlem', photo: 'Fotoğraf', audio: 'Sesli not', videoNote: 'Video not' }[ev.kind]
+        : { note: 'Field note', aiObs: 'AI observation', photo: 'Photo', audio: 'Voice note', videoNote: 'Video note' }[ev.kind]) || 'Kayıt',
       detail: String(ev.text).slice(0, 180),
       location: ev.lat != null && ev.lon != null
         ? ev.lat.toFixed(5) + ', ' + Number(coordLon(ev)).toFixed(5)
@@ -276,6 +290,9 @@ const FieldInspectionAi = (function () {
 
   function renderPanelHtml(summary) {
     if (!summary) return '<p class="ftai-empty">' + escapeHtml(tr() ? 'Özet üretilemedi.' : 'Could not build summary.') + '</p>';
+    const src = summary.aiSource === 'llm'
+      ? (tr() ? 'Bulut AI özeti' : 'Cloud AI summary')
+      : (tr() ? 'Yerel AI özeti' : 'Local AI summary');
     const findings = (summary.findings || []).slice(0, 4).map(f =>
       '<article class="ftai-card ftai-sev-' + f.severity + '">'
       + '<span class="ftai-chip">' + escapeHtml(f.title) + '</span>'
@@ -283,10 +300,276 @@ const FieldInspectionAi = (function () {
     ).join('');
     const actions = (summary.actions || []).slice(0, 3).map(a => '<li>' + escapeHtml(a) + '</li>').join('');
     return '<div class="ftai-panel">'
+      + '<p class="ftai-source-badge">' + escapeHtml(src) + '</p>'
       + '<p class="ftai-lead">' + escapeHtml(summary.narrative) + '</p>'
       + (findings ? '<div class="ftai-cards">' + findings + '</div>' : '')
       + (actions ? '<ul class="ftai-actions">' + actions + '</ul>' : '')
       + '</div>';
+  }
+
+  function severityLabel(sev) {
+    const map = tr()
+      ? { critical: 'Kritik', warning: 'Uyarı', info: 'Gözlem' }
+      : { critical: 'Critical', warning: 'Warning', info: 'Observation' };
+    return map[sev] || map.info;
+  }
+
+  function refineObservation(raw) {
+    let text = String(raw || '').trim();
+    const original = text;
+    if (!text) return { raw: original, text: '', themes: [], severity: 'info' };
+    let prefix = '';
+    const dirMatch = text.match(DIRECTION_RE);
+    if (dirMatch) {
+      prefix = dirMatch[0].replace(/[:\s—-]+$/, '').trim();
+      prefix = prefix.charAt(0).toUpperCase() + prefix.slice(1);
+      text = text.slice(dirMatch[0].length).trim();
+    }
+    text = text.replace(FILLER_RE, ' ').replace(/\s+/g, ' ').trim();
+    if (prefix && text) text = prefix + ' — ' + text;
+    else if (prefix) text = prefix;
+    if (text) text = text.charAt(0).toUpperCase() + text.slice(1);
+    if (text && !/[.!?]$/.test(text)) text += '.';
+    const themes = classifyThemes(text);
+    const severity = noteSeverity(text);
+    const signals = detectCoachSignals(text);
+    return { raw: original, text, themes, severity, signals };
+  }
+
+  function detectCoachSignals(text) {
+    const t = String(text || '');
+    return {
+      roadWidth: /yol\s*genişliği|şerit\s*genişliği|cadde\s*genişliği|dar\s*yol|yol\s*dar|genişlik\s*(yeterli\s*değil|yetersiz|dar|kısa|az)|yeterli\s*değil.*genişlik|genişlik.*yeterli\s*değil|road\s*width|lane\s*width|too\s*narrow/i.test(t),
+      length: /uzunluk|mesafe|ne\s*kadar\s*uzun|boyu|metre\s*uzun|kaç\s*metre|length|distance/i.test(t),
+      areaSize: /alan\s*büyüklüğü|büyüklük|metrekare|hektar|dönüm|m2|m²|ne\s*kadar\s*alan|geniş\s*alan|parsel\s*büyüklüğü|area\s*size|how\s*large/i.test(t),
+      slope: /eğim|rampa|teras|yükseklik|yamaç|diklik|çok\s*eğim|slope|gradient|inclin/i.test(t),
+      forest: /orman|ağaçlık|yoğun\s*bitki|fundalık|çalılık|koru|woodland|forest|tree\s*cover/i.test(t),
+      forestDense: /yoğun\s*orman|sık\s*ağaç|ağaçlık\s*alan|içinden\s*geç/i.test(t),
+      agriculture: /tarım|ekili|hububat|buğday|arpa|çayır|mera|zeytinlik|bağ|crop|farmland|agricult/i.test(t),
+      boundary: /sınır|çevre|çit|tel\s*çit|perimeter|boundary|fence/i.test(t),
+      water: /su|dere|kanal|nehir|stream|river/i.test(t),
+      building: /bina|kat|cephe|daire|net\s*alan|brüt|arsa|gayrimenkul|konut|villa|apart|property|façade|storey|facade/i.test(t),
+    };
+  }
+
+  function pushCoach(candidates, item) {
+    candidates.push({
+      id: item.id,
+      priority: item.priority,
+      action: item.action,
+      measureKind: item.measureKind || null,
+      message: typeof item.message === 'function' ? item.message() : item.message,
+      actionLabel: typeof item.actionLabel === 'function' ? item.actionLabel() : item.actionLabel,
+    });
+  }
+
+  function pickCoachingSuggestion(refined) {
+    if (!refined?.text) return null;
+    const { text, severity, themes } = refined;
+    const signals = refined.signals || detectCoachSignals(text);
+    const themeIds = new Set((themes || []).map(t => t.id));
+    const candidates = [];
+
+    if (severity === 'critical' && themeIds.has('structural')) {
+      pushCoach(candidates, {
+        id: 'video_structural', priority: 100, action: 'video',
+        message: () => tr() ? 'Yapısal hasar kritik — kısa video ile belgelemek ister misiniz?' : 'Structural damage is critical — capture a short video?',
+        actionLabel: () => tr() ? '🎬 Video çek' : '🎬 Record video',
+      });
+    }
+    if (signals.roadWidth || (themeIds.has('access') && /genişlik|dar\s*yol|yeterli\s*değil/i.test(text))) {
+      pushCoach(candidates, {
+        id: 'measure_road_width', priority: 98, action: 'measure_line', measureKind: 'line',
+        message: () => tr() ? 'Yol genişliği geçti — şerit boyunca ölçüm çizgisi çekelim mi?' : 'Road width mentioned — draw a measure line across the lane?',
+        actionLabel: () => tr() ? '📏 Genişlik ölç' : '📏 Measure width',
+      });
+    }
+    if (severity === 'critical') {
+      pushCoach(candidates, {
+        id: 'photo_critical', priority: 95, action: 'photo',
+        message: () => tr() ? 'Kritik gözlem — fotoğrafla kayıt altına almak ister misiniz?' : 'Critical finding — add a photo for evidence?',
+        actionLabel: () => tr() ? '📷 Fotoğraf çek' : '📷 Take photo',
+      });
+    }
+    if (signals.areaSize || (signals.agriculture && /büyüklük|alan|hektar|dönüm|metrekare/i.test(text))) {
+      pushCoach(candidates, {
+        id: 'measure_area_size', priority: 94, action: 'measure_area', measureKind: 'area',
+        message: () => tr() ? 'Alan büyüklüğü geçti — poligon ile alanı ölçelim mi?' : 'Area size mentioned — measure with a polygon?',
+        actionLabel: () => tr() ? '⬠ Alan ölç' : '⬠ Measure area',
+      });
+    }
+    if (signals.boundary) {
+      pushCoach(candidates, {
+        id: 'measure_boundary', priority: 92, action: 'measure_area', measureKind: 'area',
+        message: () => tr() ? 'Sınır / çevre geçti — alan veya çevre için poligon çizelim mi?' : 'Boundary mentioned — draw a polygon for area or perimeter?',
+        actionLabel: () => tr() ? '⬠ Sınır ölç' : '⬠ Measure boundary',
+      });
+    }
+    if (themeIds.has('structural') || themeIds.has('safety')) {
+      pushCoach(candidates, {
+        id: 'photo_structural', priority: 90, action: 'photo',
+        message: () => tr() ? 'Yapısal veya güvenlik bulgusu — yakından fotoğraf önerilir.' : 'Structural or safety issue — a close-up photo is recommended.',
+        actionLabel: () => tr() ? '📷 Fotoğraf çek' : '📷 Take photo',
+      });
+    }
+    if (signals.length && !signals.roadWidth) {
+      pushCoach(candidates, {
+        id: 'measure_length', priority: 89, action: 'measure_line', measureKind: 'line',
+        message: () => tr() ? 'Uzunluk / mesafe geçti — kırık ölçüm çizgisi çekelim mi?' : 'Length or distance mentioned — draw a measure line?',
+        actionLabel: () => tr() ? '📏 Uzunluk ölç' : '📏 Measure length',
+      });
+    }
+    if (themeIds.has('drainage') || (signals.water && /drenaj|birik|tıkan/i.test(text))) {
+      pushCoach(candidates, {
+        id: 'photo_drainage', priority: 85, action: 'photo',
+        message: () => tr() ? 'Drenaj sorunu — su birikintisini fotoğraflamak ister misiniz?' : 'Drainage issue — photograph the standing water?',
+        actionLabel: () => tr() ? '📷 Fotoğraf çek' : '📷 Take photo',
+      });
+    }
+    if (signals.forestDense || (signals.forest && /yoğun|sık/i.test(text))) {
+      pushCoach(candidates, {
+        id: 'video_forest', priority: 86, action: 'video',
+        message: () => tr() ? 'Yoğun ağaçlık / orman — kısa video ile alanı kaydedelim mi?' : 'Dense woodland — record a short video of the area?',
+        actionLabel: () => tr() ? '🎬 Video kaydet' : '🎬 Record video',
+      });
+    } else if (signals.forest || themeIds.has('forest')) {
+      pushCoach(candidates, {
+        id: 'photo_forest', priority: 84, action: 'photo',
+        message: () => tr() ? 'Orman / ağaçlık alan — genel görünüm fotoğrafı önerilir.' : 'Forest or woodland — capture an overview photo.',
+        actionLabel: () => tr() ? '📷 Fotoğraf çek' : '📷 Take photo',
+      });
+    }
+    if (signals.agriculture || themeIds.has('agriculture')) {
+      pushCoach(candidates, {
+        id: 'photo_agriculture', priority: 83, action: 'photo',
+        message: () => tr() ? 'Tarım alanı — ekim / arazi durumunu fotoğraflayalım mı?' : 'Agricultural land — photograph crop or field condition?',
+        actionLabel: () => tr() ? '📷 Fotoğraf çek' : '📷 Take photo',
+      });
+    }
+    if (signals.slope || themeIds.has('terrain')) {
+      pushCoach(candidates, {
+        id: 'slope_terrain', priority: 82, action: 'slope',
+        message: () => tr() ? 'Eğim / yükseklik geçti — bu noktada eğim analizi yapalım mı?' : 'Slope or elevation mentioned — run slope analysis here?',
+        actionLabel: () => tr() ? '📐 Eğim analizi' : '📐 Slope analysis',
+      });
+    }
+    if (themeIds.has('vegetation') && !signals.forest && !signals.agriculture) {
+      pushCoach(candidates, {
+        id: 'photo_vegetation', priority: 78, action: 'photo',
+        message: () => tr() ? 'Bitki örtüsü — yakından fotoğraf eklemek faydalı olabilir.' : 'Vegetation noted — a close-up photo may help.',
+        actionLabel: () => tr() ? '📷 Fotoğraf çek' : '📷 Take photo',
+      });
+    }
+    if (themeIds.has('access') && !signals.roadWidth) {
+      pushCoach(candidates, {
+        id: 'photo_access', priority: 75, action: 'photo',
+        message: () => tr() ? 'Erişim / yol — güzergâhı fotoğraflamak ister misiniz?' : 'Access or road — photograph the route?',
+        actionLabel: () => tr() ? '📷 Fotoğraf çek' : '📷 Take photo',
+      });
+    }
+    if (severity === 'warning') {
+      pushCoach(candidates, {
+        id: 'photo_warning', priority: 70, action: 'photo',
+        message: () => tr() ? 'Uyarı seviyesi gözlem — görsel kayıt eklemek faydalı olabilir.' : 'Warning-level observation — a visual record may help.',
+        actionLabel: () => tr() ? '📷 Fotoğraf çek' : '📷 Take photo',
+      });
+    }
+
+    const intent = typeof FieldInspectionModes !== 'undefined'
+      ? FieldInspectionModes.getCurrentIntent() : 'general';
+    if (intent === 'valuation' && (signals.building || signals.areaSize)) {
+      pushCoach(candidates, {
+        id: 'coach_val_measure', priority: 93, action: 'measure_area', measureKind: 'area',
+        message: () => tr() ? 'Gayrimenkul gözlemi — alan veya cephe ölçümü eklemek ister misiniz?' : 'Property note — add area or façade measurement?',
+        actionLabel: () => tr() ? '⬠ Alan ölç' : '⬠ Measure area',
+      });
+      pushCoach(candidates, {
+        id: 'coach_val_photo', priority: 88, action: 'photo',
+        message: () => tr() ? 'Yapı özelliklerini fotoğrafla — cephe ve hasar detayı.' : 'Photograph building traits — façade and damage detail.',
+        actionLabel: () => tr() ? '📷 Fotoğraf çek' : '📷 Take photo',
+      });
+    }
+    if (intent === 'tourism') {
+      pushCoach(candidates, {
+        id: 'coach_tour_photo', priority: 86, action: 'photo',
+        message: () => tr() ? 'Güzel an — fotoğraf çekin; sinematik raporda haritada kalır.' : 'Capture the moment — it stays on your map in the cinematic report.',
+        actionLabel: () => tr() ? '📷 Anı fotoğrafı' : '📷 Memory photo',
+      });
+    }
+    if (intent === 'plan' && (themeIds.has('access') || /parsel|fonksiyon|imar|taks|kaks|emsal/i.test(text))) {
+      pushCoach(candidates, {
+        id: 'coach_plan_photo', priority: 87, action: 'photo',
+        message: () => tr() ? 'Plan bulgusu — sahayı fotoğraflayarak rapora bağlayın.' : 'Plan finding — photograph site to link report to map.',
+        actionLabel: () => tr() ? '📷 Fotoğraf çek' : '📷 Take photo',
+      });
+    }
+
+    candidates.sort((a, b) => b.priority - a.priority);
+    const top = candidates[0];
+    if (!top) return null;
+    return {
+      id: top.id,
+      action: top.action,
+      measureKind: top.measureKind,
+      message: top.message,
+      actionLabel: top.actionLabel,
+      lat: null,
+      lon: null,
+    };
+  }
+
+  function canShowCoach(suggestion) {
+    if (!suggestion) return false;
+    if (Date.now() - _lastCoachTs < COACH_COOLDOWN_MS) return false;
+    const dismissed = _dismissedCoachIds.get(suggestion.id);
+    if (dismissed && Date.now() - dismissed < COACH_THEME_COOLDOWN_MS) return false;
+    return true;
+  }
+
+  function markCoachShown() {
+    _lastCoachTs = Date.now();
+  }
+
+  function dismissCoach(suggestionId) {
+    if (suggestionId) _dismissedCoachIds.set(suggestionId, Date.now());
+  }
+
+  function buildLlmEventContext(data) {
+    const events = collectEvents(data);
+    return events.slice(-24).map(ev => ({
+      kind: ev.kind,
+      text: String(ev.text || '').slice(0, 220),
+      severity: ev.severity || 'info',
+      lat: ev.lat != null ? Number(ev.lat.toFixed(5)) : null,
+      lon: ev.lon != null ? Number(ev.lon.toFixed(5)) : null,
+    })).filter(e => e.text);
+  }
+
+  function renderObservationCardHtml(refined, noteNum, meta) {
+    if (!refined?.text) return '';
+    const themes = (refined.themes || []).slice(0, 2).map(t => tr() ? t.tr : t.en).join(' · ');
+    const primary = themes || severityLabel(refined.severity);
+    const evidence = [];
+    const coach = pickCoachingSuggestion(refined);
+    if (coach?.action === 'photo') evidence.push(tr() ? 'Fotoğraf önerilir' : 'Photo suggested');
+    else if (coach?.action === 'video') evidence.push(tr() ? 'Video önerilir' : 'Video suggested');
+    else if (coach?.action === 'measure_line') evidence.push(tr() ? 'Uzunluk ölçümü' : 'Length measure');
+    else if (coach?.action === 'measure_area') evidence.push(tr() ? 'Alan ölçümü' : 'Area measure');
+    else if (coach?.action === 'slope') evidence.push(tr() ? 'Eğim analizi' : 'Slope analysis');
+    const srcBadge = meta?.source === 'llm'
+      ? '<span class="ftai-obs-src">' + escapeHtml(tr() ? 'Bulut AI' : 'Cloud AI') + '</span>'
+      : '';
+    return '<article class="ftai-obs-card ftai-sev-' + refined.severity + '">'
+      + '<div class="ftai-obs-meta">'
+      + '<span class="ftai-obs-sev">' + escapeHtml(severityLabel(refined.severity)) + '</span>'
+      + '<span class="ftai-obs-cat">' + escapeHtml(primary) + '</span>'
+      + srcBadge
+      + (noteNum ? '<span class="ftai-obs-num">#' + escapeHtml(String(noteNum)) + '</span>' : '')
+      + '</div>'
+      + '<p class="ftai-obs-text">' + escapeHtml(refined.text) + '</p>'
+      + (evidence.length ? '<p class="ftai-obs-evidence">' + escapeHtml(evidence.join(' · ')) + '</p>' : '')
+      + '<p class="ftai-obs-gps">' + escapeHtml(tr() ? 'Canlı GPS konumuna kaydedildi' : 'Saved at live GPS position') + '</p>'
+      + '</article>';
   }
 
   function getGpsForAiNote() {
@@ -300,39 +583,115 @@ const FieldInspectionAi = (function () {
     return null;
   }
 
-  function saveAiVoiceNote(text) {
-    const raw = String(text || '').trim();
-    if (!raw) return false;
-    if (typeof requireProject !== 'function' || typeof makeFieldNote !== 'function') return false;
-    let saved = false;
+  function saveAiObservationFromRefined(refined, raw, onDone, meta) {
+    if (!refined?.text) {
+      if (onDone) onDone(null);
+      return;
+    }
+    if (typeof requireProject !== 'function' || typeof makeFieldNote !== 'function') {
+      if (onDone) onDone(null);
+      return;
+    }
     requireProject(() => {
       const geo = getGpsForAiNote();
       if (!geo) {
         if (typeof showHint === 'function') showHint(tr() ? 'GPS veya harita konumu gerekli' : 'GPS or map position required');
+        if (onDone) onDone(null);
         return;
       }
-      const sev = noteSeverity(raw);
-      const prefix = sev === 'critical' ? '[KRİTİK] ' : (sev === 'warning' ? '[UYARI] ' : '');
-      const n = makeFieldNote(geo.lat, geo.lon, prefix + raw, null);
-      if (n && typeof S !== 'undefined') {
-        S.objects.push(n);
-        S.selectedIds = [n.id];
-        if (typeof pushHistory === 'function') pushHistory();
-        if (typeof scheduleProjectSave === 'function') scheduleProjectSave();
-        if (typeof buildFieldNotesList === 'function') buildFieldNotesList();
-        if (typeof buildLayerPanel === 'function') buildLayerPanel();
-        if (typeof scheduleRender === 'function') scheduleRender();
-        if (typeof showHint === 'function') {
-          showHint(tr() ? 'AI saha notu #' + n.noteNum + ' kaydedildi' : 'AI field note #' + n.noteNum + ' saved');
-        }
-        saved = true;
+      const n = makeFieldNote(geo.lat, geo.lon, refined.text, null);
+      if (!n || typeof S === 'undefined') {
+        if (onDone) onDone(null);
+        return;
       }
+      n.captureMode = 'ai_observation';
+      n.aiSeverity = refined.severity;
+      n.aiTagged = true;
+      n.aiRawText = raw != null ? raw : refined.raw;
+      n.aiThemeIds = (refined.themes || []).map(t => t.id);
+      n.aiRefineSource = meta?.source || 'local';
+      S.objects.push(n);
+      S.selectedIds = [n.id];
+      if (typeof pushHistory === 'function') pushHistory();
+      if (typeof scheduleProjectSave === 'function') scheduleProjectSave();
+      if (typeof buildFieldNotesList === 'function') buildFieldNotesList();
+      if (typeof buildLayerPanel === 'function') buildLayerPanel();
+      if (typeof scheduleRender === 'function') scheduleRender();
+
+      let coach = pickCoachingSuggestion(refined);
+      if (coach) {
+        coach = { ...coach, lat: geo.lat, lon: geo.lon };
+        if (!canShowCoach(coach)) coach = null;
+        else markCoachShown();
+      }
+
+      if (typeof showHint === 'function') {
+        showHint(tr()
+          ? 'Gözlem #' + n.noteNum + ' kaydedildi'
+          : 'Observation #' + n.noteNum + ' saved');
+      }
+      if (onDone) onDone({ note: n, refined, geo, coach, refineSource: meta?.source || 'local' });
+      if (typeof FieldInspectionRadar !== 'undefined') FieldInspectionRadar.noteObservation(refined);
     });
-    return saved;
+  }
+
+  function saveAiObservation(raw, onDone) {
+    const refined = refineObservation(raw);
+    saveAiObservationFromRefined(refined, raw, onDone, { source: 'local' });
+  }
+
+  function saveQuickObservation(text) {
+    let ok = false;
+    saveAiObservation(text, () => { ok = true; });
+    return ok;
+  }
+
+  function executeCoachAction(coach) {
+    if (!coach?.action) return false;
+    if (coach.action === 'photo' && typeof activateFieldPhotoTool === 'function') {
+      activateFieldPhotoTool();
+      return true;
+    }
+    if (coach.action === 'video' && typeof activateFieldVideoTool === 'function') {
+      activateFieldVideoTool();
+      return true;
+    }
+    if (coach.action === 'slope' && coach.lat != null && typeof createFieldSlopeCircleAtLatLon === 'function') {
+      createFieldSlopeCircleAtLatLon(coach.lat, coach.lon, 28);
+      if (typeof showHint === 'function') showHint(tr() ? 'Eğim analizi başlatıldı' : 'Slope analysis started');
+      return true;
+    }
+    if ((coach.action === 'measure_line' || coach.action === 'measure_area') && typeof activateFieldMeasureTool === 'function') {
+      activateFieldMeasureTool(coach.action === 'measure_area' || coach.measureKind === 'area' ? 'area' : 'line');
+      return true;
+    }
+    return false;
   }
 
   function patchTrialHooks() {
     if (!window.FIELD_TRIAL_AI_ENABLED) return;
+    if (typeof openFieldNotes === 'function' && !openFieldNotes.__ftaiRedirect) {
+      const origNotes = openFieldNotes;
+      window.openFieldNotes = function ftaiOpenFieldNotes() {
+        if (typeof FieldTrialAiShell !== 'undefined' && FieldTrialAiShell.openSheet) {
+          FieldTrialAiShell.openSheet();
+          return;
+        }
+        origNotes();
+      };
+      window.openFieldNotes.__ftaiRedirect = true;
+    }
+    if (typeof startFieldNotePlacement === 'function' && !startFieldNotePlacement.__ftaiRedirect) {
+      const origPin = startFieldNotePlacement;
+      window.startFieldNotePlacement = function ftaiStartFieldNotePlacement() {
+        if (typeof FieldTrialAiShell !== 'undefined' && FieldTrialAiShell.openSheet) {
+          FieldTrialAiShell.openSheet();
+          return;
+        }
+        origPin();
+      };
+      window.startFieldNotePlacement.__ftaiRedirect = true;
+    }
     if (typeof buildInspectionPlaybackPayload === 'function' && !buildInspectionPlaybackPayload.__ftaiPatched) {
       const orig = buildInspectionPlaybackPayload;
       const wrapped = function (data) {
@@ -365,8 +724,20 @@ const FieldInspectionAi = (function () {
     enhancePayload,
     buildReportAiSectionHtml,
     renderPanelHtml,
-    saveAiVoiceNote,
+    renderObservationCardHtml,
+    refineObservation,
+    buildLlmEventContext,
+    detectCoachSignals,
+    pickCoachingSuggestion,
+    canShowCoach,
+    dismissCoach,
+    saveAiObservation,
+    saveAiObservationFromRefined,
+    saveQuickObservation,
+    saveAiVoiceNote: saveAiObservation,
+    executeCoachAction,
     noteSeverity,
+    severityLabel,
     patchTrialHooks,
   };
 })();
